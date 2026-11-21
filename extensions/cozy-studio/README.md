@@ -29,7 +29,12 @@ Cozy Studio on this computer.
     project with a prompt ready to send (it is not sent for you). The agent
     uses the `cozy-studio-mcp` skill and asks before it changes anything.
   - **Studio**: version and pending update, Agent access level and ChatGPT
-    sign-in.
+    sign-in. Under **Workers**: how many of Studio's workers are busy, how
+    many jobs wait in the queue, and each provider with work against its own
+    limit ("ChatGPT 3/8 · 2 waiting"). It warns when provider dispatch is on
+    hold (Studio started with `STUDIO_HOLD_PROVIDER_DISPATCH=1` and leaves the
+    jobs it found at startup waiting) and when the Codex app-server is running,
+    because jobs on it spend Codex usage.
 - **Refresh** reads everything again (at most once every 20 seconds).
 
 The extension only reads. It never starts, retries or cancels jobs, changes
@@ -70,6 +75,11 @@ Studio 0.2.0 and older have no summary, so the extension falls back to one full
 jobs snapshot (`studio_jobs`, about 200 KB) at start and every 10 minutes,
 applies Studio's UI event stream (`GET /api/events`) to it, and reads provider
 readiness (`GET /api/readiness`) every 5 minutes and `studio_status` every 30.
+
+With any Studio, the worker pool (`GET /api/health`, about 1.5 KB) at start,
+every minute while jobs run or wait, every 10 minutes when Studio is idle, and
+3 seconds after a job changes state. It is plain HTTP, which does not check
+Agent access, so the extension skips it while Agent access is off.
 
 Either way, one call runs at a time, each with a 30-second timeout. A call that
 times out is tried again after 2 minutes; the panel keeps what it last read.

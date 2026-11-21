@@ -3,7 +3,7 @@
   "name": "cozy-studio",
   "title": "Cozy Studio",
   "description": "Watch your local Cozy Studio image jobs, ChatGPT usage and unorganized Library images in the sidebar, and hand organizing to an agent.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": "gvastethecreator",
   "icon": "icon.svg",
   "categories": [

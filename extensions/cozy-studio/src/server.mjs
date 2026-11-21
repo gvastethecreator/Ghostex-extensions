@@ -92,6 +92,8 @@ const state = {
   /** Legacy only: the ChatGPT session from /api/readiness. */
   chatgpt: null,
   syncedAt: null,
+  /** Studio's worker pool, from /api/health. */
+  workers: null,
   /**
    * Ghostex refuses a whole panel when one action needs a permission the user has not granted, so
    * the agent action is left out after a refusal that names agents.start. Each studio_status read
@@ -220,6 +222,24 @@ async function syncReadiness() {
   state.chatgpt = readiness?.chatgptSession ?? null;
 }
 
+async function syncWorkers() {
+  const health = await studioFetch("/api/health");
+  const worker = health?.worker;
+  state.workers = worker
+    ? {
+        max: worker.maxConcurrentJobs ?? 0,
+        active: worker.activeWorkerCount ?? 0,
+        queued: worker.queuedJobs ?? 0,
+        stopping: worker.stopping === true,
+        limits: worker.providerLimits ?? {},
+        activeByProvider: worker.activeByProvider ?? {},
+        waiting: worker.waiting ?? [],
+        hold: health.providerDispatch?.hold === true,
+        appServer: health.appServer?.running ? { pid: health.appServer.pid ?? null } : null,
+      }
+    : null;
+}
+
 async function syncStatus() {
   const status = await tool("studio_status");
   state.status = {
@@ -246,6 +266,7 @@ function applyEvent(event) {
     return false;
   }
   if (!event.type?.startsWith("job.") || !event.payload?.id) return false;
+  if (JOB_CHANGES.has(event.type)) soon("workers", AFTER_JOB_CHANGE);
   if (state.api === "summary") {
     if (JOB_CHANGES.has(event.type)) soon("jobs", AFTER_JOB_CHANGE);
     return false;
@@ -330,6 +351,8 @@ function keepFollowing() {
 
 const timers = new Map();
 let queue = Promise.resolve();
+/** Kinds that read Studio over plain HTTP, which does not check Agent access, so they skip while it is off. */
+const PLAIN_HTTP = new Set(["readiness", "workers"]);
 
 const tasks = {
   jobs: { run: syncJobs, every: () => 10 * MINUTE },
@@ -339,6 +362,11 @@ const tasks = {
     every: () => (state.api === "legacy" ? 5 * MINUTE : null),
   },
   status: { run: syncStatus, every: () => (state.api === "legacy" ? 30 * MINUTE : 10 * MINUTE) },
+  // About 1.5 KB. Every minute while Studio works; a job changing state also brings it forward.
+  workers: {
+    run: () => (state.accessOff ? "skipped" : syncWorkers()),
+    every: () => (state.workers?.active || state.workers?.queued ? MINUTE : 10 * MINUTE),
+  },
 };
 
 function schedule(kind, delay) {
@@ -359,7 +387,12 @@ function run(kind) {
     timers.delete(kind);
     try {
       if ((await tasks[kind].run()) !== "skipped") state.connection = "online";
-      if (kind !== "readiness") state.accessOff = false;
+      if (!PLAIN_HTTP.has(kind) && state.accessOff) {
+        state.accessOff = false;
+        // The plain HTTP reads skipped while access was off.
+        soon("workers", 0);
+        if (state.api === "legacy") soon("readiness", 0);
+      }
       if (!timers.has(kind)) schedule(kind, tasks[kind].every());
       keepFollowing();
     } catch (error) {
@@ -634,6 +667,65 @@ function studioBlock() {
   return { id: "health", type: "rows", tab: "studio", items };
 }
 
+const PROVIDERS = {
+  codex: "Codex",
+  chatgpt: "ChatGPT",
+  grok: "Grok",
+  google: "Google",
+  antigravity: "Antigravity",
+  fal: "fal",
+  openai: "OpenAI",
+  replicate: "Replicate",
+  comfy: "ComfyUI",
+  dry_run: "Dry run",
+};
+
+function workersBlock() {
+  const workers = state.workers;
+  if (!workers) return null;
+  const waiting = new Map();
+  for (const job of workers.waiting) waiting.set(job.providerId, (waiting.get(job.providerId) ?? 0) + 1);
+  const items = [
+    {
+      id: "workers",
+      icon: "cpu",
+      dot: workers.stopping ? "yellow" : workers.active ? "green" : "gray",
+      title: workers.active ? `${workers.active} of ${plural(workers.max, "worker")} busy` : `Idle · ${plural(workers.max, "worker")}`,
+      subtitle: workers.stopping ? "Studio is stopping. Queued jobs wait for its next start." : workers.queued ? `${workers.queued} queued` : "Nothing queued",
+    },
+  ];
+  const busy = (id) => workers.activeByProvider[id] ?? 0;
+  const providers = [...new Set([...Object.keys(workers.activeByProvider), ...waiting.keys()])].sort((left, right) => busy(right) - busy(left));
+  for (const id of providers) {
+    const limit = workers.limits[id];
+    items.push({
+      id: `provider-${id}`,
+      dot: busy(id) ? "green" : "blue",
+      title: PROVIDERS[id] ?? label(id, "Provider"),
+      trailing: [limit ? `${busy(id)}/${limit}` : `${busy(id)} busy`, waiting.get(id) && `${waiting.get(id)} waiting`].filter(Boolean).join(" · "),
+    });
+  }
+  if (workers.hold) {
+    items.push({
+      id: "hold",
+      icon: "player-pause",
+      dot: "yellow",
+      title: "Provider dispatch is on hold",
+      subtitle: "Jobs Studio found at startup wait. New jobs run.",
+    });
+  }
+  if (workers.appServer) {
+    items.push({
+      id: "app-server",
+      icon: "alert-triangle",
+      dot: "yellow",
+      title: "Codex app-server is running",
+      subtitle: `Jobs it runs spend Codex usage.${workers.appServer.pid ? ` PID ${workers.appServer.pid}.` : ""}`,
+    });
+  }
+  return { id: "workers", type: "rows", tab: "studio", title: "Workers", items };
+}
+
 const buttons = (tab) => ({
   id: `${tab}-buttons`,
   type: "buttons",
@@ -675,7 +767,7 @@ function documentFor() {
     });
     blocks = [summaryBlock(), notice("jobs"), notice("library"), notice("studio")];
   } else {
-    blocks = [summaryBlock(), quotaBlock(), activeBlock(), attentionBlock(), buttons("jobs"), ...libraryBlocks(), studioBlock(), buttons("studio")].filter(Boolean);
+    blocks = [summaryBlock(), quotaBlock(), activeBlock(), attentionBlock(), buttons("jobs"), ...libraryBlocks(), studioBlock(), workersBlock(), buttons("studio")].filter(Boolean);
   }
   return { schema: 1, title: "Cozy Studio", tabs, blocks };
 }
@@ -685,6 +777,8 @@ function documentFor() {
 
 let rendering = null;
 let renderAgain = false;
+/** The last document each surface accepted, so a read that changed nothing writes nothing. */
+const written = new Map();
 
 /** Writes the panel to the sidebar and the side panel, at most once a second. */
 function render() {
@@ -693,12 +787,16 @@ function render() {
     return;
   }
   rendering = (async () => {
-    const document = documentFor();
+    const body = JSON.stringify({ document: documentFor() });
     for (const query of ["", "?surface=sidePanel"]) {
+      if (written.get(query) === body) continue;
       // A write that never answers would hold every later render, so it gives up after 10 s.
-      const response = await fetch(`${api}/panel${query}`, { method: "PUT", headers: ghostexHeaders, body: JSON.stringify({ document }), signal: AbortSignal.timeout(10 * SECOND) });
+      const response = await fetch(`${api}/panel${query}`, { method: "PUT", headers: ghostexHeaders, body, signal: AbortSignal.timeout(10 * SECOND) });
       const answer = await response.json().catch(() => ({}));
-      if (answer.ok) continue;
+      if (answer.ok) {
+        written.set(query, body);
+        continue;
+      }
       if (state.agentsGranted && /agents\.start/.test(answer.message ?? "")) {
         console.error("Ghostex refused the panel because agents.start is not granted; drawing it without the agent action.");
         state.agentsGranted = false;
@@ -748,4 +846,5 @@ createServer((request, response) => {
   render();
   run("jobs");
   run("status");
+  run("workers");
 });
