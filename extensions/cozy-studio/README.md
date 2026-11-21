@@ -1,0 +1,106 @@
+# Cozy Studio
+
+See what your local [Cozy Studio](https://github.com/gvastethecreator/cozy-studio)
+is doing without leaving Ghostex: image jobs in progress, failed batches, jobs
+to review, your ChatGPT usage and the Library images that still have no tags or
+collection. Ghostex draws it with its own rows, so it matches both themes and
+also shows on the Ghostex phone app. Needs Ghostex 11.8 or newer and a running
+Cozy Studio on this computer.
+
+![Jobs tab](metadata/jobs.png)
+
+## What it shows
+
+- **Section above your projects**: one Cozy Studio row with what is happening
+  now ("2 running · 1 failed in 24 h"). The dot is green while jobs run, red
+  after a failure and yellow when Studio's Agent access is off. Click it to
+  open Studio.
+- **Cozy Studio mode** (its button in the sidebar's top row) and **side
+  panel** (pick Cozy Studio in the side panel's view list), with three tabs:
+  - **Jobs**: the ChatGPT usage (the share of the usage window left, or a
+    warning when jobs spend credits or the usage is used up), jobs in progress
+    grouped by batch, batches that failed in the last 24 hours, and how many
+    jobs Studio could not confirm and needs you to review. Click a row to open
+    that batch or job in Studio, or the review row to open the jobs to review.
+    Studio 0.2.0 and older open the workspace instead.
+  - **Library**: each workspace with images that have no tags or collection.
+    Click one to open Studio on its unorganized images. Its menu has
+    **Organize with an agent**, which opens a new agent in your Cozy Studio
+    project with a prompt ready to send (it is not sent for you). The agent
+    uses the `cozy-studio-mcp` skill and asks before it changes anything.
+  - **Studio**: version and pending update, Agent access level and ChatGPT
+    sign-in.
+- **Refresh** reads everything again (at most once every 20 seconds).
+
+The extension only reads. It never starts, retries or cancels jobs, changes
+settings or touches Library files.
+
+## Setup
+
+1. Run Cozy Studio. Studio writes the port it listens on to `server.json` in
+   its data folder (`%LOCALAPPDATA%\Cozy Studio` on Windows,
+   `~/Library/Application Support/Cozy Studio` on macOS,
+   `~/.local/share/cozy-studio` on Linux), and the extension reads it before
+   each call, so it finds Studio on another port too. Without the file it uses
+   `http://127.0.0.1:17223`, Studio's default address.
+2. In Studio, keep **Settings > Advanced & maintenance > Agent access** at
+   Read only or higher. The extension reads Studio through the same read-only
+   tools agents use, so Studio's Agent access governs it: at Off, the panel
+   asks you to turn it on.
+3. Install the extension from **Settings > Extensions** in Ghostex.
+
+If Studio is not running, the panel says so and follows Studio again within 30
+seconds of its start.
+
+## How it stays light on Studio
+
+With a Cozy Studio newer than 0.2.0:
+
+- The jobs summary (`studio_jobs` with `summary: true` through
+  `POST /api/mcp/call`, about 2 KB: counts, batches in progress, failures of
+  the last 24 hours) at start, every 10 minutes, after the stream reconnects,
+  and 3 seconds after a job changes state. Changes that arrive together share
+  one read; progress events cause none.
+- Studio's agent event stream (`GET /api/agent/events`) says when jobs change.
+  It follows Agent access: Studio ends it when the user turns Agent access off.
+- `studio_status` (ChatGPT usage, unorganized images, version) at start, every
+  10 minutes, after a sign-in change and on Refresh.
+
+Studio 0.2.0 and older have no summary, so the extension falls back to one full
+jobs snapshot (`studio_jobs`, about 200 KB) at start and every 10 minutes,
+applies Studio's UI event stream (`GET /api/events`) to it, and reads provider
+readiness (`GET /api/readiness`) every 5 minutes and `studio_status` every 30.
+
+Either way, one call runs at a time, each with a 30-second timeout. A call that
+times out is tried again after 2 minutes; the panel keeps what it last read.
+
+## Preferences
+
+None.
+
+## Permissions
+
+- `network`: reads Cozy Studio's local HTTP API on `127.0.0.1` (port 17223, or
+  the one Studio's `server.json` names). It makes no other network requests
+  besides the scoped local Ghostex API.
+- `agents.start`: **Organize with an agent** opens a new agent with a draft
+  prompt. Nothing is sent until you send it. Until you allow it in Settings >
+  Extensions, the panel leaves that action out and says how to allow it.
+
+The extension runs a small Node.js server while it is on. The server is not
+sandboxed, and Ghostex shows this when you install the extension. It uses only
+Node.js built-ins and has no dependencies. Besides the network, it reads one
+file: Studio's `server.json`.
+
+## Development
+
+`dist/server.mjs` is a byte-identical copy of `src/server.mjs`:
+
+```sh
+cp src/server.mjs dist/server.mjs
+node --check dist/server.mjs
+node tooling/validate.mjs extensions/cozy-studio/ghostex-extension.json
+```
+
+To develop against another Studio, set `COZY_STUDIO_URL` (for example
+`http://127.0.0.1:17300`) in the server's environment. Ghostex does not set it.

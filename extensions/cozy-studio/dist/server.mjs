@@ -1,0 +1,751 @@
+// Cozy Studio's sidebar server. Ghostex starts it while the extension is on and gives it
+// GHOSTEX_API_URL and GHOSTEX_API_TOKEN, which reach the extension API (/api/ext/v1) for this
+// extension only. It reads a running Cozy Studio (https://github.com/gvastethecreator/cozy-studio)
+// on this computer and draws what it is doing in the panel. It never writes to Studio.
+//
+// Load on Studio stays light. With a Studio that has the jobs summary (after 0.2.0):
+// - studio_jobs with summary: true (about 2 KB) at start, a few seconds after a job changes state,
+//   after a reconnect and every 10 minutes. Studio's agent event stream says when jobs change.
+// - studio_status (ChatGPT usage, unorganized images, version) at start, every 10 minutes, after a
+//   sign-in change and on Refresh.
+// Studio 0.2.0 and older lack the summary, so the server falls back to one full jobs snapshot
+// (studio_jobs, about 200 KB) at start and every 10 minutes, applies Studio's UI event stream to
+// it, and reads provider readiness every 5 minutes and studio_status every 30.
+// Calls go one at a time, each with a 30 s timeout.
+import { readFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+const port = Number.parseInt(process.argv[2] ?? "", 10);
+if (!Number.isInteger(port) || port < 1) {
+  throw new Error("Ghostex must supply a valid {port} argument");
+}
+const api = `${process.env.GHOSTEX_API_URL}/api/ext/v1`;
+const token = process.env.GHOSTEX_API_TOKEN;
+const ghostexHeaders = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+
+const SECOND = 1000;
+const MINUTE = 60 * SECOND;
+const CALL_TIMEOUT = 30 * SECOND;
+const OFFLINE_RETRY = 30 * SECOND;
+const ACCESS_RETRY = 5 * MINUTE;
+const SLOW_RETRY = 2 * MINUTE;
+const AFTER_JOB_CHANGE = 3 * SECOND;
+const STREAM_SILENCE = 45 * SECOND; // Studio sends a keepalive every 10 s.
+const FAILED_WINDOW = 24 * 60 * MINUTE;
+const OPEN = new Set(["queued", "running", "needs_review"]);
+/** Job events that change a job's state; job.progress does not. */
+const JOB_CHANGES = new Set(["job.created", "job.running", "job.completed", "job.failed", "job.cancelled"]);
+
+// ---------------------------------------------------------------------------------------------
+// Where Studio is
+
+/** The file a running Studio writes with the port it bound (Studio's docs/agents/mcp.md). */
+function discoveryFile() {
+  if (process.platform === "win32") return join(process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local"), "Cozy Studio", "server.json");
+  if (process.platform === "darwin") return join(homedir(), "Library", "Application Support", "Cozy Studio", "server.json");
+  return join(process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "cozy-studio", "server.json");
+}
+
+/** Studio's origin, read again before each call so a Studio that moved to another port is found. */
+function studioOrigin() {
+  // COZY_STUDIO_URL is for development against another Studio.
+  if (process.env.COZY_STUDIO_URL) return process.env.COZY_STUDIO_URL.replace(/\/+$/, "");
+  try {
+    const { port: studioPort, pid } = JSON.parse(readFileSync(discoveryFile(), "utf8"));
+    if (Number.isInteger(studioPort) && Number.isInteger(pid)) {
+      try {
+        process.kill(pid, 0);
+        return `http://127.0.0.1:${studioPort}`;
+      } catch (error) {
+        // EPERM: the process runs under another user. Anything else: a file left by a crash.
+        if (error.code === "EPERM") return `http://127.0.0.1:${studioPort}`;
+      }
+    }
+  } catch {}
+  return "http://127.0.0.1:17223";
+}
+
+let studio = studioOrigin();
+
+// ---------------------------------------------------------------------------------------------
+// State
+
+/** Everything the panel shows. */
+const state = {
+  /** connecting | online | offline */
+  connection: "connecting",
+  /** Studio refused its read-only tools: Agent access is Off. */
+  accessOff: false,
+  slow: false,
+  /** summary: Studio has the jobs summary. legacy: Studio 0.2.0 or older. null: not known yet. */
+  api: null,
+  /** The jobs summary, from Studio or built from the legacy snapshot. */
+  jobs: null,
+  /** Legacy only: open jobs by id and failed jobs of the last 24 hours, to apply events to. */
+  open: new Map(),
+  failed: [],
+  workspaceNames: new Map(),
+  /** From studio_status. */
+  status: null,
+  /** Legacy only: the ChatGPT session from /api/readiness. */
+  chatgpt: null,
+  syncedAt: null,
+  /**
+   * Ghostex refuses a whole panel when one action needs a permission the user has not granted, so
+   * the agent action is left out after a refusal that names agents.start. Each studio_status read
+   * tries it again, in case the user granted it since.
+   */
+  agentsGranted: true,
+};
+
+// ---------------------------------------------------------------------------------------------
+// Studio
+
+class StudioOffline extends Error {}
+class StudioAccessOff extends Error {}
+class StudioRefused extends Error {
+  constructor(message, status, body) {
+    super(message);
+    this.status = status;
+    this.body = body;
+  }
+}
+
+async function studioFetch(path, init = {}) {
+  studio = studioOrigin();
+  let response;
+  try {
+    response = await fetch(`${studio}${path}`, { ...init, signal: AbortSignal.timeout(CALL_TIMEOUT) });
+  } catch (error) {
+    if (error.name === "TimeoutError") {
+      state.slow = true;
+      throw error;
+    }
+    throw new StudioOffline(error.message);
+  }
+  state.slow = false;
+  const body = await response.json().catch(() => null);
+  if (response.status === 403 && body?.access === "off") throw new StudioAccessOff(body.error);
+  if (!response.ok) throw new StudioRefused(`${path}: HTTP ${response.status}`, response.status, body);
+  return body;
+}
+
+/** A read-only Studio MCP tool. Studio checks Agent access on these calls. */
+function tool(name, args = {}) {
+  return studioFetch("/api/mcp/call", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ name, arguments: args }),
+  });
+}
+
+const preview = (job) => (job.promptPreview ?? job.originalPrompt ?? "").replace(/\s+/g, " ").trim();
+const legacyJob = (job) => ({
+  id: job.id,
+  status: job.status,
+  batchId: job.batchId ?? null,
+  workspaceId: job.workspaceId ?? "default",
+  preview: preview(job),
+  error: job.error ?? null,
+  updatedAt: job.updatedAt ?? job.createdAt ?? new Date().toISOString(),
+});
+
+/** Legacy jobs grouped by batch (a job without a batch is its own group), newest first. */
+function legacyGroups(jobs) {
+  const byKey = new Map();
+  for (const job of jobs) {
+    const key = job.batchId ?? job.id;
+    byKey.set(key, [...(byKey.get(key) ?? []), job]);
+  }
+  return [...byKey.values()]
+    .map((items) => items.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)))
+    .sort((left, right) => right[0].updatedAt.localeCompare(left[0].updatedAt))
+    .slice(0, 10)
+    .map((items) => ({
+      items,
+      batchId: items[0].batchId,
+      jobId: items[0].id,
+      workspaceId: items[0].workspaceId,
+      workspaceName: state.workspaceNames.get(items[0].workspaceId) ?? (items[0].workspaceId === "default" ? "Default" : "Workspace"),
+      promptPreview: items[0].preview,
+      updatedAt: items[0].updatedAt,
+    }));
+}
+
+/** Builds the jobs summary from a legacy snapshot, in the shape newer Studios return. */
+function legacySummary() {
+  const open = [...state.open.values()];
+  const counts = { queued: 0, running: 0, needs_review: 0 };
+  for (const job of open) counts[job.status] += 1;
+  const failed = state.failed.filter((job) => Date.now() - Date.parse(job.updatedAt) < FAILED_WINDOW);
+  return {
+    counts,
+    active: legacyGroups(open.filter((job) => job.status !== "needs_review")).map(({ items, ...group }) => ({
+      ...group,
+      counts: Object.fromEntries(["queued", "running"].map((status) => [status, items.filter((job) => job.status === status).length])),
+    })),
+    recentFailures: legacyGroups(failed).map(({ items, ...group }) => ({ ...group, failed: items.length, error: items[0].error })),
+    reviewGroups: new Set(open.filter((job) => job.status === "needs_review").map((job) => job.batchId ?? job.id)).size,
+  };
+}
+
+async function syncJobs() {
+  if (state.api !== "legacy") {
+    try {
+      state.jobs = await tool("studio_jobs", { summary: true });
+      state.api = "summary";
+      state.syncedAt = new Date();
+      return;
+    } catch (error) {
+      // Studio 0.2.0 and older refuse the summary argument.
+      if (!(error instanceof StudioRefused && error.status === 400 && error.body?.error === "Invalid tool arguments")) throw error;
+      state.api = "legacy";
+      // Its slower pace starts now; the provider readiness it needs is read after this snapshot.
+      schedule("readiness", 0);
+    }
+  }
+  // Open jobs always come back; status: failed makes the history page the latest failures.
+  const page = await tool("studio_jobs", { status: "failed", limit: 50 });
+  for (const workspace of page.workspaces ?? []) state.workspaceNames.set(workspace.id, workspace.name);
+  state.open = new Map(page.open.map((job) => [job.id, legacyJob(job)]));
+  state.failed = page.history.map(legacyJob);
+  state.jobs = legacySummary();
+  state.syncedAt = new Date();
+}
+
+async function syncReadiness() {
+  const readiness = await studioFetch("/api/readiness");
+  state.chatgpt = readiness?.chatgptSession ?? null;
+}
+
+async function syncStatus() {
+  const status = await tool("studio_status");
+  state.status = {
+    version: status.update?.currentVersion ?? null,
+    behind: status.update?.behind ?? 0,
+    latestVersion: status.update?.latestVersion ?? null,
+    channel: status.update?.channel ?? null,
+    accessLabel: status.mcpAccessLabel ?? null,
+    libraryWritable: status.health?.library?.writable ?? null,
+    projectPath: status.health?.runtime?.cwd ?? null,
+    unorganized: status.unorganized ?? { total: 0, workspaces: [] },
+    chatgptUsage: status.chatgptUsage ?? null,
+  };
+  for (const workspace of state.status.unorganized.workspaces) state.workspaceNames.set(workspace.id, workspace.name);
+  if (status.jobs && state.api === "summary") state.jobs = status.jobs;
+  state.agentsGranted = true;
+}
+
+/** Applies one Studio event. Returns true when the panel should change now. */
+function applyEvent(event) {
+  if (event.type === "auth.updated") {
+    if (state.api === "legacy") soon("readiness", 2 * SECOND);
+    else soon("status", 10 * SECOND);
+    return false;
+  }
+  if (!event.type?.startsWith("job.") || !event.payload?.id) return false;
+  if (state.api === "summary") {
+    if (JOB_CHANGES.has(event.type)) soon("jobs", AFTER_JOB_CHANGE);
+    return false;
+  }
+  const job = legacyJob(event.payload);
+  if (OPEN.has(job.status)) {
+    state.open.set(job.id, job);
+  } else {
+    state.open.delete(job.id);
+    if (job.status === "failed") state.failed = [job, ...state.failed.filter((item) => item.id !== job.id)].slice(0, 50);
+  }
+  state.jobs = legacySummary();
+  return true;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Studio's event stream
+
+let stream = null;
+
+async function followStudio() {
+  const controller = new AbortController();
+  stream = controller;
+  let silence = setTimeout(() => controller.abort(), STREAM_SILENCE);
+  try {
+    // The agent stream follows Agent access; Studio 0.2.0 and older have only the UI's stream.
+    const path = state.api === "summary" ? "/api/agent/events" : "/api/events";
+    const response = await fetch(`${studio}${path}`, { signal: controller.signal });
+    if (!response.ok) throw new Error(`${path}: HTTP ${response.status}`);
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for await (const chunk of response.body) {
+      clearTimeout(silence);
+      silence = setTimeout(() => controller.abort(), STREAM_SILENCE);
+      buffer += decoder.decode(chunk, { stream: true }).replace(/\r\n/g, "\n");
+      let end;
+      while ((end = buffer.indexOf("\n\n")) !== -1) {
+        const data = buffer
+          .slice(0, end)
+          .split("\n")
+          .filter((line) => line.startsWith("data:"))
+          .map((line) => line.slice(5).trimStart())
+          .join("\n");
+        buffer = buffer.slice(end + 2);
+        if (!data) continue;
+        let event;
+        try {
+          event = JSON.parse(data);
+        } catch {
+          continue;
+        }
+        if (applyEvent(event)) render();
+      }
+    }
+  } finally {
+    clearTimeout(silence);
+    if (stream === controller) stream = null;
+  }
+}
+
+function stopFollowing() {
+  stream?.abort();
+  stream = null;
+}
+
+/**
+ * Keeps the stream open while Studio answers; after a drop, a fresh snapshot covers the gap. A
+ * stream that dropped within a minute waits a minute, so a failing stream never loops snapshots.
+ */
+function keepFollowing() {
+  if (stream || state.connection !== "online" || state.accessOff || !state.api) return;
+  const openedAt = Date.now();
+  followStudio()
+    .catch(() => {})
+    .finally(() => {
+      if (state.connection === "online") schedule("jobs", Date.now() - openedAt < MINUTE ? MINUTE : 5 * SECOND);
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scheduling: one Studio call at a time, each kind at its own pace.
+
+const timers = new Map();
+let queue = Promise.resolve();
+
+const tasks = {
+  jobs: { run: syncJobs, every: () => 10 * MINUTE },
+  // Legacy only. Raw HTTP, so it waits while Agent access is off like the tool calls.
+  readiness: {
+    run: () => (state.api !== "legacy" || state.accessOff ? "skipped" : syncReadiness()),
+    every: () => (state.api === "legacy" ? 5 * MINUTE : null),
+  },
+  status: { run: syncStatus, every: () => (state.api === "legacy" ? 30 * MINUTE : 10 * MINUTE) },
+};
+
+function schedule(kind, delay) {
+  clearTimeout(timers.get(kind)?.timer);
+  if (delay === null) return timers.delete(kind);
+  timers.set(kind, { at: Date.now() + delay, timer: setTimeout(() => run(kind), delay) });
+}
+
+/** Runs a kind within delay, keeping an earlier run that is already due. */
+function soon(kind, delay) {
+  const pending = timers.get(kind);
+  if (!pending || pending.at > Date.now() + delay) schedule(kind, delay);
+}
+
+function run(kind) {
+  queue = queue.then(async () => {
+    clearTimeout(timers.get(kind)?.timer);
+    timers.delete(kind);
+    try {
+      if ((await tasks[kind].run()) !== "skipped") state.connection = "online";
+      if (kind !== "readiness") state.accessOff = false;
+      if (!timers.has(kind)) schedule(kind, tasks[kind].every());
+      keepFollowing();
+    } catch (error) {
+      if (error instanceof StudioOffline) {
+        if (state.connection !== "offline") console.error(`Cozy Studio is not answering at ${studio}`);
+        state.connection = "offline";
+        // The next Studio may be an older or newer one.
+        state.api = null;
+        stopFollowing();
+        schedule(kind, OFFLINE_RETRY);
+      } else if (error instanceof StudioAccessOff) {
+        state.connection = "online";
+        state.accessOff = true;
+        stopFollowing();
+        schedule(kind, ACCESS_RETRY);
+      } else if (error.name === "TimeoutError") {
+        console.error(`${kind}: Studio did not answer within ${CALL_TIMEOUT / SECOND} s`);
+        schedule(kind, SLOW_RETRY);
+      } else {
+        console.error(`${kind}: ${error.message}`);
+        schedule(kind, tasks[kind].every() ?? 10 * MINUTE);
+      }
+    }
+    render();
+  });
+  return queue;
+}
+
+let lastRefresh = 0;
+function refreshAll() {
+  if (Date.now() - lastRefresh < 20 * SECOND) return;
+  lastRefresh = Date.now();
+  for (const kind of Object.keys(tasks)) run(kind);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The panel
+
+const studioLink = (query = {}) => {
+  const search = new URLSearchParams(query).toString();
+  return { openUrl: `${studio}/${search ? `?${search}` : ""}` };
+};
+/** Studio after 0.2.0 opens a batch or a job from a link; older ones open the workspace. */
+const groupLink = (group) =>
+  studioLink(state.api === "summary" ? (group.batchId ? { batch: group.batchId } : { job: group.jobId }) : { workspace: group.workspaceId });
+const label = (text, fallback) => {
+  const value = String(text ?? "").replace(/\s+/g, " ").trim();
+  return (value || fallback).slice(0, 200);
+};
+const plural = (count, one, many = `${one}s`) => `${count.toLocaleString("en-US")} ${count === 1 ? one : many}`;
+const clock = (iso) => new Date(iso).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+
+function summaryBlock() {
+  const { queued = 0, running = 0, needs_review = 0 } = state.jobs?.counts ?? {};
+  const failed = (state.jobs?.recentFailures ?? []).reduce((sum, group) => sum + group.failed, 0);
+  let dot = "gray";
+  let subtitle = "Idle";
+  if (state.connection === "connecting") subtitle = "Connecting…";
+  else if (state.connection === "offline") subtitle = "Not running";
+  else if (state.accessOff) {
+    dot = "yellow";
+    subtitle = "Agent access is off";
+  } else {
+    const parts = [];
+    if (running) parts.push(`${running} running`);
+    if (queued) parts.push(`${queued} queued`);
+    if (failed) parts.push(`${failed} failed in 24 h`);
+    if (!running && !queued && needs_review) parts.push(`${needs_review} to review`);
+    if (parts.length) subtitle = parts.join(" · ");
+    dot = running || queued ? "green" : failed ? "red" : "gray";
+  }
+  return {
+    id: "summary",
+    type: "rows",
+    tab: "jobs",
+    items: [
+      {
+        id: "studio",
+        icon: "icon.svg",
+        dot,
+        title: "Cozy Studio",
+        subtitle,
+        ...(state.slow ? { badge: "slow" } : {}),
+        action: studioLink(),
+      },
+    ],
+  };
+}
+
+function quotaBlock() {
+  const usage = state.status?.chatgptUsage;
+  if (usage && usage.state !== "unknown") {
+    if (usage.state === "window" && typeof usage.windowPercentLeft === "number") {
+      const value = Math.max(0, Math.min(100, Math.round(usage.windowPercentLeft)));
+      return { id: "quota", type: "progress", tab: "jobs", title: "ChatGPT", value, max: 100, label: [`${value}% left`, usage.windowLabel].filter(Boolean).join(" · ") };
+    }
+    const exhausted = usage.state === "exhausted";
+    return {
+      id: "quota",
+      type: "rows",
+      tab: "jobs",
+      items: [
+        {
+          id: "quota",
+          icon: "message-chatbot",
+          dot: exhausted ? "red" : "yellow",
+          title: exhausted ? "ChatGPT usage is used up" : "ChatGPT jobs spend credits",
+          subtitle: label(usage.summary, exhausted ? "ChatGPT jobs fail until the usage window resets." : "The usage window is used up. Credits cost money."),
+        },
+      ],
+    };
+  }
+  const legacy = state.chatgpt?.usage;
+  if (state.chatgpt?.state !== "ready" || legacy?.unit !== "quota_percent" || typeof legacy.available !== "number") return null;
+  const value = Math.max(0, Math.min(100, legacy.available));
+  return { id: "quota", type: "progress", tab: "jobs", title: "ChatGPT", value, max: 100, label: `${legacy.display ?? `${value}%`} left` };
+}
+
+function activeBlock() {
+  const active = state.jobs?.active ?? [];
+  if (!active.length) return { id: "active", type: "empty", tab: "jobs", title: "Nothing running", subtitle: "New jobs show here as Studio starts them.", icon: "player-pause" };
+  return {
+    id: "active",
+    type: "rows",
+    tab: "jobs",
+    title: "In progress",
+    show: 8,
+    items: active.map((group, index) => {
+      const { running = 0, queued = 0, completed = 0 } = group.counts;
+      const total = Object.values(group.counts).reduce((sum, count) => sum + count, 0);
+      return {
+        id: `active-${index}`,
+        dot: running ? "green" : "blue",
+        title: label(group.promptPreview, "Image job"),
+        subtitle: label(group.workspaceName, "Workspace"),
+        trailing: [running && `${running} running`, queued && `${queued} queued`, state.api === "summary" && total > 1 && `${completed}/${total} done`].filter(Boolean).join(" · "),
+        action: groupLink(group),
+      };
+    }),
+  };
+}
+
+function attentionBlock() {
+  const items = (state.jobs?.recentFailures ?? []).map((group, index) => ({
+    id: `failed-${index}`,
+    dot: "red",
+    title: label(group.promptPreview, "Image job"),
+    subtitle: label(`${group.workspaceName} · ${plural(group.failed, "job")} failed${group.error ? `: ${group.error}` : ""}`, "Failed"),
+    trailing: clock(group.updatedAt),
+    action: groupLink(group),
+  }));
+  const review = state.jobs?.counts?.needs_review ?? 0;
+  if (review) {
+    items.push({
+      id: "review",
+      dot: "yellow",
+      title: `${plural(review, "job")} to review`,
+      subtitle: `In ${plural(state.jobs.reviewGroups, "batch", "batches")}. Studio could not confirm their results.`,
+      action: studioLink(state.api === "summary" ? { jobs: "review" } : {}),
+    });
+  }
+  if (!items.length) return null;
+  return { id: "attention", type: "rows", tab: "jobs", title: "Needs attention", show: 6, items };
+}
+
+function libraryBlocks() {
+  const unorganized = state.status?.unorganized;
+  if (!unorganized) return [{ id: "library", type: "empty", tab: "library", title: "Reading the Library…", icon: "loader2" }];
+  if (!unorganized.total) return [{ id: "library", type: "empty", tab: "library", title: "Every image is organized", subtitle: "Each one has tags or a collection.", icon: "circle-check" }];
+  const project = state.status.projectPath;
+  return [
+    {
+      id: "library",
+      type: "rows",
+      tab: "library",
+      title: `${plural(unorganized.total, "image")} without tags or collection`,
+      show: 10,
+      items: [...unorganized.workspaces]
+        .sort((left, right) => right.count - left.count)
+        .slice(0, 100)
+        .map((workspace, index) => ({
+          id: `ws-${index}`,
+          icon: "folder",
+          title: label(workspace.name, "Workspace"),
+          trailing: workspace.count.toLocaleString("en-US"),
+          action: studioLink({ workspace: workspace.id, unorganized: "true" }),
+          menu: [
+            { title: "Open in Studio", icon: "external-link", action: studioLink({ workspace: workspace.id, unorganized: "true" }) },
+            ...(project && state.agentsGranted
+              ? [
+                  {
+                    title: "Organize with an agent",
+                    icon: "sparkles",
+                    action: {
+                      newAgent: {
+                        project,
+                        draft: `Use the cozy-studio-mcp skill to organize the Cozy Studio workspace "${workspace.name}" (id ${workspace.id}). It has ${workspace.count} images with no tags or collection. Look at them, propose one scheme of tags and collections, and apply it only after I confirm.`,
+                      },
+                    },
+                  },
+                ]
+              : []),
+          ],
+        })),
+    },
+    {
+      id: "library-hint",
+      type: "text",
+      tab: "library",
+      text: !project
+        ? "Click a workspace to see its unorganized images in Studio."
+        : state.agentsGranted
+          ? "Click a workspace to see its unorganized images in Studio. Its menu can start an agent with an organize prompt ready to send."
+          : "Click a workspace to see its unorganized images in Studio. To start an agent that organizes one from its menu, allow Cozy Studio to start agents (agents.start) in Settings > Extensions.",
+    },
+  ];
+}
+
+function studioBlock() {
+  const status = state.status;
+  if (!status) return { id: "health", type: "empty", tab: "studio", title: "Reading Studio…", icon: "loader2" };
+  const updateText =
+    status.behind > 0
+      ? status.channel === "releases"
+        ? `Version ${status.latestVersion} is available`
+        : `${plural(status.behind, "commit")} behind`
+      : "Up to date";
+  const items = [
+    {
+      id: "version",
+      icon: "icon.svg",
+      dot: status.behind > 0 ? "yellow" : "green",
+      title: `Studio ${status.version ?? ""}`.trim(),
+      subtitle: status.behind > 0 ? `${updateText}. Update in Settings > Help & updates.` : updateText,
+      action: studioLink(),
+    },
+    { id: "access", icon: "robot", title: "Agent access", trailing: label(status.accessLabel, "Unknown") },
+  ];
+  const usage = status.chatgptUsage;
+  if (usage) {
+    items.push({
+      id: "chatgpt",
+      icon: "message-chatbot",
+      dot: usage.state === "window" ? "green" : usage.state === "exhausted" ? "red" : "yellow",
+      title: "ChatGPT",
+      subtitle: label(usage.summary, usage.state === "unknown" ? "Studio cannot read the usage" : "Signed in"),
+    });
+  } else if (state.chatgpt) {
+    items.push({
+      id: "chatgpt",
+      icon: "message-chatbot",
+      dot: state.chatgpt.state === "ready" ? "green" : "yellow",
+      title: "ChatGPT",
+      subtitle: label(state.chatgpt.authLabel, "Not signed in"),
+      trailing: state.chatgpt.usage?.display ? `${state.chatgpt.usage.display} left` : undefined,
+    });
+  }
+  if (status.libraryWritable === false) {
+    items.push({ id: "library", icon: "alert-triangle", dot: "red", title: "Library folder", subtitle: "Studio cannot write to it." });
+  }
+  if (state.syncedAt) {
+    items.push({
+      id: "synced",
+      icon: "refresh",
+      title: "Live",
+      subtitle:
+        state.api === "summary"
+          ? `Jobs read at ${clock(state.syncedAt.toISOString())}, again when Studio reports a change.`
+          : `Jobs snapshot at ${clock(state.syncedAt.toISOString())}, then Studio's events.`,
+    });
+  }
+  return { id: "health", type: "rows", tab: "studio", items };
+}
+
+const buttons = (tab) => ({
+  id: `${tab}-buttons`,
+  type: "buttons",
+  tab,
+  items: [
+    { title: "Open Studio", icon: "external-link", style: "primary", action: studioLink() },
+    { title: "Refresh", icon: "refresh", action: { extension: "refresh" } },
+  ],
+});
+
+function documentFor() {
+  const tabs = [
+    { id: "jobs", title: "Jobs", icon: "photo" },
+    { id: "library", title: "Library", icon: "books" },
+    { id: "studio", title: "Studio", icon: "heart-rate-monitor" },
+  ];
+  let blocks;
+  if (state.connection === "offline" || state.connection === "connecting") {
+    const offline = state.connection === "offline";
+    const notice = (tab) => ({
+      id: `${tab}-notice`,
+      type: "empty",
+      tab,
+      title: offline ? "Cozy Studio is not running" : "Connecting to Cozy Studio…",
+      subtitle: offline ? `Nothing answers at ${studio}. Start Studio and this panel follows it within 30 seconds.` : `Reading ${studio}`,
+      icon: offline ? "plug-connected-x" : "loader2",
+      ...(offline ? { action: { extension: "refresh" } } : {}),
+    });
+    blocks = [summaryBlock(), notice("jobs"), notice("library"), notice("studio")];
+  } else if (state.accessOff) {
+    const notice = (tab) => ({
+      id: `${tab}-notice`,
+      type: "empty",
+      tab,
+      title: "Turn on Agent access in Studio",
+      subtitle: "Studio Settings > Advanced & maintenance > Agent access. Read only is enough.",
+      icon: "lock",
+      action: studioLink(),
+    });
+    blocks = [summaryBlock(), notice("jobs"), notice("library"), notice("studio")];
+  } else {
+    blocks = [summaryBlock(), quotaBlock(), activeBlock(), attentionBlock(), buttons("jobs"), ...libraryBlocks(), studioBlock(), buttons("studio")].filter(Boolean);
+  }
+  return { schema: 1, title: "Cozy Studio", tabs, blocks };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ghostex
+
+let rendering = null;
+let renderAgain = false;
+
+/** Writes the panel to the sidebar and the side panel, at most once a second. */
+function render() {
+  if (rendering) {
+    renderAgain = true;
+    return;
+  }
+  rendering = (async () => {
+    const document = documentFor();
+    for (const query of ["", "?surface=sidePanel"]) {
+      // A write that never answers would hold every later render, so it gives up after 10 s.
+      const response = await fetch(`${api}/panel${query}`, { method: "PUT", headers: ghostexHeaders, body: JSON.stringify({ document }), signal: AbortSignal.timeout(10 * SECOND) });
+      const answer = await response.json().catch(() => ({}));
+      if (answer.ok) continue;
+      if (state.agentsGranted && /agents\.start/.test(answer.message ?? "")) {
+        console.error("Ghostex refused the panel because agents.start is not granted; drawing it without the agent action.");
+        state.agentsGranted = false;
+        renderAgain = true;
+        return;
+      }
+      console.error(`PUT panel${query}: ${answer.message ?? response.status}`);
+    }
+  })()
+    .catch((error) => console.error(`panel: ${error.message}`))
+    .finally(() => {
+      setTimeout(() => {
+        rendering = null;
+        if (renderAgain) {
+          renderAgain = false;
+          render();
+        }
+      }, SECOND);
+    });
+}
+
+createServer((request, response) => {
+  if (request.url === "/health") {
+    response.writeHead(200).end();
+    return;
+  }
+  // gxserver's copy of a tap on an extension action, signed with this extension's own token.
+  if (request.method === "POST" && request.url === "/ghostex/panel-action") {
+    if (request.headers.authorization !== `Bearer ${token}`) {
+      response.writeHead(401).end();
+      return;
+    }
+    let body = "";
+    request.on("data", (chunk) => (body += chunk));
+    request.on("end", () => {
+      response.writeHead(204).end();
+      let event = {};
+      try {
+        event = JSON.parse(body || "{}");
+      } catch {}
+      if (event.name === "refresh") refreshAll();
+    });
+    return;
+  }
+  response.writeHead(404).end();
+}).listen(port, "127.0.0.1", () => {
+  render();
+  run("jobs");
+  run("status");
+});
