@@ -26,4 +26,9 @@
   shut down by itself and ends only Studio's processes if it is still up 15
   seconds later. Stop and Restart ask first when jobs are running or queued. Open
   Studio goes to the UI dev server on port 17222 while it runs.
+- Keep Studio running (Windows, off by default): a switch on the Studio tab
+  that starts Studio again when two checks 15 seconds apart find it down, with
+  Start's checks, longer waits between starts and a stop after 3 failed starts
+  in 10 minutes. Stop in the panel pauses it until the next Start. The panel
+  keeps the time of each outage and shows the last one.
 - Finds Studio on another port through the discovery file Studio writes.

@@ -3,7 +3,8 @@
 See what your local [Cozy Studio](https://github.com/gvastethecreator/cozy-studio)
 is doing without leaving Ghostex: image jobs in progress, failed batches, jobs
 to review, your ChatGPT usage and the Library images that still have no tags or
-collection. On Windows it also starts, restarts and stops Studio. Ghostex draws
+collection. On Windows it also starts, restarts and stops Studio, and can keep
+it running. Ghostex draws
 it with its own rows, so it matches both themes and also shows on the Ghostex
 phone app. Needs Ghostex 11.8 or newer and Cozy Studio on this computer.
 
@@ -39,8 +40,12 @@ phone app. Needs Ghostex 11.8 or newer and Cozy Studio on this computer.
 - **Start, Restart and Stop** (Windows): the Studio tab and the menu of the
   Cozy Studio row start Studio while it is down, and restart or stop it while
   it runs. See [Starting and stopping Studio](#starting-and-stopping-studio).
+- **Keep Studio running** (Windows): a switch on the Studio tab that starts
+  Studio again when it goes down. See
+  [Keeping Studio running](#keeping-studio-running).
 
-Apart from Stop and Restart, which end the jobs Studio has in flight, the
+Apart from Stop, Restart and Keep Studio running, which end or rerun the jobs
+Studio has in flight, the
 extension never starts, retries or cancels jobs, changes settings or touches
 Library files.
 
@@ -75,6 +80,32 @@ The panel learns Studio's folder from a running Studio's health check and keeps
 it in the extension's data folder, so Start appears after Studio has run once
 while the extension was on. On macOS and Linux the panel shows Studio but does
 not start or stop it.
+
+## Keeping Studio running
+
+**Keep Studio running** on the Studio tab (Windows) is off until you turn it
+on, and stays as you left it when Ghostex restarts. While it is on:
+
+- Every 30 seconds the panel checks that something listens on Studio's port, a
+  plain connection that costs Studio nothing.
+- Studio counts as down when two checks 15 seconds apart find nothing on its
+  ports and its health check does not answer. Then the panel starts Studio the
+  way **Start** does, with the same checks, so it never starts a second Studio.
+  Studio's own restart (after an update or Restart) keeps its launcher and UI
+  running, so it never counts as down.
+- Starts wait longer each time: 30 seconds, then 1, 2 and 5 minutes. After 3
+  failed starts in a row within 10 minutes the panel stops trying and shows the
+  error. Tap the switch or **Start** to try again.
+- **Stop** in the panel pauses it until the next **Start** or until you tap the
+  switch. Stopping Studio any other way, such as Ctrl+C in its terminal, counts
+  as going down, so the panel starts it again.
+- Each time it finds Studio down, the panel keeps the time in `keeper.json` in
+  the extension's data folder, and the Studio tab shows the last one ("Studio
+  was down at 23:41 / It was started again at 23:42") with how many times in
+  the last 24 hours.
+
+Studio runs the jobs it had in flight again when it starts, which can spend
+provider usage again.
 
 ## Setup
 
@@ -136,10 +167,11 @@ None.
 The extension runs a small Node.js server while it is on. The server is not
 sandboxed, and Ghostex shows this when you install the extension. It uses only
 Node.js built-ins and has no dependencies. Besides the network, it reads
-Studio's `server.json` and keeps Studio's folder in its own data folder. To
-start, restart and stop Studio it runs Windows' own tools (PowerShell for the
-process list and the start, `taskkill` for the stop), only when you tap those
-buttons. No Ghostex permission covers this: Ghostex checks permissions on its
+Studio's `server.json` and keeps Studio's folder and the Keep Studio running
+state in its own data folder. To start, restart and stop Studio it runs
+Windows' own tools (PowerShell for the process list and the start, `taskkill`
+for the stop), only when you tap those buttons or, with Keep Studio running on,
+when Studio is down. No Ghostex permission covers this: Ghostex checks permissions on its
 own API and panel actions, and these buttons send the tap back to the server.
 
 ## Development

@@ -2,7 +2,8 @@
 // GHOSTEX_API_URL and GHOSTEX_API_TOKEN, which reach the extension API (/api/ext/v1) for this
 // extension only. It reads a running Cozy Studio (https://github.com/gvastethecreator/cozy-studio)
 // on this computer and draws what it is doing in the panel. It never changes Studio's jobs,
-// settings or Library; on Windows the panel also starts, restarts and stops Studio on request.
+// settings or Library; on Windows the panel also starts, restarts and stops Studio on request, and
+// with Keep Studio running on it starts Studio again when Studio goes down.
 //
 // Load on Studio stays light. With a Studio that has the jobs summary (after 0.2.0):
 // - studio_jobs with summary: true (about 2 KB) at start, a few seconds after a job changes state,
@@ -462,32 +463,36 @@ const control = {
   error: null,
 };
 
-/** The checkout this extension learned from Studio's health check, kept across restarts. */
-const checkoutFile = process.env.GHOSTEX_EXTENSION_DATA_DIR ? join(process.env.GHOSTEX_EXTENSION_DATA_DIR, "studio.json") : null;
-const isCheckout = (root) => typeof root === "string" && existsSync(join(root, "scripts", "dev.ts"));
-// COZY_STUDIO_DIR is for development against another checkout.
-let checkout = process.env.COZY_STUDIO_DIR || readCheckout();
+/** The extension's own folder, kept across restarts: Studio's checkout and Keep Studio running. */
+const dataDir = process.env.GHOSTEX_EXTENSION_DATA_DIR || null;
 
-function readCheckout() {
+function readData(name) {
   try {
-    const { root } = JSON.parse(readFileSync(checkoutFile, "utf8"));
-    return isCheckout(root) ? root : null;
+    return JSON.parse(readFileSync(join(dataDir, name), "utf8"));
   } catch {
     return null;
   }
 }
 
+function writeData(name, value) {
+  if (!dataDir) return;
+  try {
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(join(dataDir, name), JSON.stringify(value));
+  } catch (error) {
+    console.error(`Could not save ${name}: ${error.message}`);
+  }
+}
+
+const isCheckout = (root) => typeof root === "string" && existsSync(join(root, "scripts", "dev.ts"));
+// COZY_STUDIO_DIR is for development against another checkout.
+let checkout = process.env.COZY_STUDIO_DIR || (isCheckout(readData("studio.json")?.root) ? readData("studio.json").root : null);
+
 /** Studio started with bun run dev works in its checkout and reports it as runtime.cwd. */
 function learnCheckout(cwd) {
   if (process.env.COZY_STUDIO_DIR || cwd === checkout || !isCheckout(cwd)) return;
   checkout = cwd;
-  if (!checkoutFile) return;
-  try {
-    mkdirSync(dirname(checkoutFile), { recursive: true });
-    writeFileSync(checkoutFile, JSON.stringify({ root: cwd }));
-  } catch (error) {
-    console.error(`Could not save Studio's folder: ${error.message}`);
-  }
+  writeData("studio.json", { root: cwd });
 }
 
 const pause = (delay) => new Promise((resolve) => setTimeout(resolve, delay));
@@ -624,22 +629,34 @@ function bunPath() {
   return candidates.find((path) => path && existsSync(path)) ?? "bun.exe";
 }
 
+/** Start refused because Studio, or something on its ports, still runs. */
+class StudioBusy extends Error {}
+
+const alive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === "EPERM";
+  }
+};
+
 async function startStudio() {
   if (!checkout) throw new Error("The panel does not know Studio's folder yet. Run Studio once with bun run dev and it learns it.");
   const origin = studioOrigin();
   // Never two backends on one Library: anything on Studio's ports, or a Studio process, stops here.
-  if (await peek("/api/health")) throw new Error(`Studio is already running at ${origin}.`);
+  if (await peek("/api/health")) throw new StudioBusy(`Studio is already running at ${origin}.`);
   const ports = [...new Set([API_PORT, Number(new URL(origin).port), UI_PORT])];
   const busy = [];
   for (const port of ports) if (await listening(port)) busy.push(port);
   const { processes, roots, foreign } = await findStudio(API_PORT);
   if (busy.length) {
     const owner = (port) => foreign.find((item) => item.port === port);
-    throw new Error(busy.map((port) => `Port ${port} is in use${owner(port) ? ` by ${describe(owner(port))}` : ""}.`).join(" "));
+    throw new StudioBusy(busy.map((port) => `Port ${port} is in use${owner(port) ? ` by ${describe(owner(port))}` : ""}.`).join(" "));
   }
   // A test Studio with a Library of its own may run beside the user's Studio (README, Development).
   const running = roots[0] ?? (process.env.COZY_STUDIO_SEPARATE_LIBRARY === "1" ? null : [...processes.values()].find((proc) => proc.role));
-  if (running) throw new Error(`A Studio process is still running: ${describe(running)}. Stop it first.`);
+  if (running) throw new StudioBusy(`A Studio process is still running: ${describe(running)}. Stop it first.`);
 
   // COZY_STUDIO_LOG is for development, to keep a test Studio's output out of the checkout.
   const log = process.env.COZY_STUDIO_LOG || join(checkout, "logs", "dev-restart.log");
@@ -655,9 +672,14 @@ async function startStudio() {
   if (launched.code !== 0) throw new Error(`Windows did not start Studio (Win32_Process.Create returned ${launched.code}).`);
   launchedPid = launched.pid;
   console.error(`Started Studio from ${checkout} (PID ${launched.pid}); its output goes to ${log}`);
-  if (!(await waitFor(async () => !!(await peek("/api/health")), 2 * MINUTE))) {
-    throw new Error(`Studio did not answer within 2 minutes. Its output is in ${log}.`);
-  }
+  let ended = false;
+  const answered = await waitFor(async () => {
+    if (await peek("/api/health")) return true;
+    ended = !alive(launched.pid);
+    return ended;
+  }, 2 * MINUTE);
+  if (ended) throw new Error(`Studio ended while it started. Its output is in ${log}.`);
+  if (!answered) throw new Error(`Studio did not answer within 2 minutes. Its output is in ${log}.`);
 }
 
 /**
@@ -731,9 +753,19 @@ async function onControl(name) {
         return;
       }
     }
-    if (action === "start") await startStudio();
-    else if (action === "stop") await stopStudio();
-    else await restartStudio(confirmed);
+    if (action === "start") {
+      // A Start resumes Keep Studio running after a Stop paused it or after it gave up.
+      if (keeper.paused || keeper.gaveUp) {
+        keeperFailures = [];
+        setKeeper({ paused: false, gaveUp: false });
+      }
+      await startStudio();
+      closeOutage(true);
+    } else if (action === "stop") {
+      // Keep Studio running must not start again what the user just stopped.
+      if (keeper.on && !keeper.paused) setKeeper({ paused: true });
+      await stopStudio();
+    } else await restartStudio(confirmed);
   } catch (error) {
     control.error = { action, message: error.message };
     console.error(`${action}: ${error.message}`);
@@ -741,7 +773,155 @@ async function onControl(name) {
     control.phase = null;
     if (!control.confirm) readAll();
     render();
+    keepWatching();
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Keep Studio running (Windows)
+//
+// Off by default. While it is on, a check every 30 s connects to Studio's port, which costs Studio
+// nothing. Studio counts as down when two checks 15 s apart find nothing on its ports and its
+// health check does not answer. Then the panel starts it through startStudio, whose checks refuse
+// while any Studio process still runs. dev.ts's own restart (exit code 75) keeps the launcher and
+// the UI on port 17222 running, so it never counts as down. Starts wait longer each time (30 s,
+// 1, 2, then 5 minutes); after 3 failed starts in a row within 10 minutes the panel gives up and
+// shows the error. A Stop from the panel pauses it until the next Start or until it is turned on
+// again. Each time Studio is found down, the time goes to keeper.json in the extension's folder.
+
+const KEEP_EVERY = 30 * SECOND;
+const KEEP_RECHECK = 15 * SECOND;
+const KEEP_BACKOFF = [30 * SECOND, MINUTE, 2 * MINUTE, 5 * MINUTE];
+const KEEP_WINDOW = 10 * MINUTE;
+const KEEP_GIVE_UP = 3;
+const DOWNS_KEPT = 100;
+
+const saved = readData("keeper.json") ?? {};
+const keeper = {
+  on: saved.on === true,
+  /** A Stop from the panel paused it. */
+  paused: saved.paused === true,
+  /** 3 starts failed in a row. */
+  gaveUp: saved.gaveUp === true,
+  /** Each time Studio was found down: { at, started?, error?, gaveUp? }, oldest first. */
+  downs: Array.isArray(saved.downs) ? saved.downs.filter((down) => typeof down?.at === "string").slice(-DOWNS_KEPT) : [],
+};
+/** The entry of `downs` for the outage going on now. */
+let outage = null;
+/** The keeper's starts, and its failed starts in a row, of the last 10 minutes. */
+let keeperStarts = [];
+let keeperFailures = [];
+
+const keeping = () => CAN_CONTROL && !!checkout && keeper.on && !keeper.paused && !keeper.gaveUp;
+
+function setKeeper(change) {
+  Object.assign(keeper, change);
+  writeData("keeper.json", { on: keeper.on, paused: keeper.paused, gaveUp: keeper.gaveUp, downs: keeper.downs.slice(-DOWNS_KEPT) });
+}
+
+/** Ends the outage going on now: Studio was started again, or came back by other means. */
+function closeOutage(started) {
+  if (!outage) return;
+  if (started) outage.started = new Date().toISOString();
+  outage = null;
+  setKeeper({});
+}
+
+let keepTimer = null;
+let checking = false;
+
+function keepWatching(delay = KEEP_EVERY) {
+  clearTimeout(keepTimer);
+  keepTimer = keeping() ? setTimeout(keepCheck, delay) : null;
+}
+
+/** Something listens on Studio's API port; with `thorough`, also on the UI port, or Studio's health answers. */
+async function studioAround(thorough) {
+  const ports = thorough ? [...new Set([Number(new URL(studioOrigin()).port), API_PORT, UI_PORT])] : [Number(new URL(studioOrigin()).port)];
+  for (const port of ports) if (await listening(port)) return true;
+  return thorough && !!(await peek("/api/health"));
+}
+
+async function keepCheck() {
+  keepTimer = null;
+  if (checking || !keeping()) return;
+  checking = true;
+  let next = KEEP_EVERY;
+  try {
+    next = await keepRound();
+  } catch (error) {
+    console.error(`Keep Studio running: ${error.message}`);
+  } finally {
+    checking = false;
+    keepWatching(next);
+  }
+}
+
+/** One check, and a start when Studio is down. Returns the wait until the next check. */
+async function keepRound() {
+  if (control.phase || control.confirm || (await studioAround(false))) {
+    if (!control.phase) closeOutage(false);
+    return KEEP_EVERY;
+  }
+  const missedAt = new Date().toISOString();
+  await pause(KEEP_RECHECK);
+  if (!keeping() || control.phase || (await studioAround(true))) return KEEP_EVERY;
+
+  const now = Date.now();
+  if (!outage) {
+    outage = { at: missedAt };
+    keeper.downs.push(outage);
+    keeper.downs = keeper.downs.slice(-DOWNS_KEPT);
+    console.error(`Studio was down at ${missedAt}`);
+    setKeeper({});
+    render();
+  }
+  keeperStarts = keeperStarts.filter((at) => now - at < KEEP_WINDOW);
+  const last = keeperStarts.at(-1);
+  const wait = last ? last + KEEP_BACKOFF[Math.min(keeperStarts.length, KEEP_BACKOFF.length) - 1] - now : 0;
+  if (wait > 0) return wait;
+  // A tap may have started a control during the checks above.
+  if (control.phase) return KEEP_EVERY;
+  control.phase = "starting";
+  keeperStarts.push(now);
+  render();
+  try {
+    await startStudio();
+    console.error("Keep Studio running started Studio again");
+    keeperFailures = [];
+    closeOutage(true);
+  } catch (error) {
+    console.error(`Keep Studio running could not start Studio: ${error.message}`);
+    outage.error = error.message;
+    if (error instanceof StudioBusy) {
+      // Studio, or something on its ports, still runs: not a failed start.
+      keeperStarts.pop();
+    } else {
+      keeperFailures = [...keeperFailures.filter((at) => now - at < KEEP_WINDOW), now];
+      if (keeperFailures.length >= KEEP_GIVE_UP) {
+        outage.gaveUp = true;
+        console.error(`Keep Studio running gave up after ${KEEP_GIVE_UP} failed starts`);
+      }
+    }
+    setKeeper({ gaveUp: outage.gaveUp === true });
+  } finally {
+    control.phase = null;
+    readAll();
+    render();
+  }
+  return KEEP_EVERY;
+}
+
+/** A tap on the switch: turns it off while it watches; otherwise on, also out of a pause or after giving up. */
+function onKeep() {
+  if (!CAN_CONTROL) return;
+  const on = !keeping();
+  keeperStarts = [];
+  keeperFailures = [];
+  outage = null;
+  setKeeper({ on, paused: false, gaveUp: false });
+  render();
+  keepWatching(on ? 5 * SECOND : KEEP_EVERY);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -760,6 +940,9 @@ const label = (text, fallback) => {
 };
 const plural = (count, one, many = `${one}s`) => `${count.toLocaleString("en-US")} ${count === 1 ? one : many}`;
 const clock = (iso) => new Date(iso).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+/** The time, with the day when it is not today. */
+const when = (iso) =>
+  new Date(iso).toDateString() === new Date().toDateString() ? clock(iso) : `${new Date(iso).toLocaleDateString("en-GB", { day: "numeric", month: "short" })} ${clock(iso)}`;
 
 function summaryBlock() {
   const { queued = 0, running = 0, needs_review = 0 } = state.jobs?.counts ?? {};
@@ -868,6 +1051,57 @@ function controlBlocks(tab) {
     items.push({ id: "how", icon: "info-circle", title: "Run Studio once with bun run dev", subtitle: cannotStart() });
   }
   return items.length ? [{ id: `${tab}-control`, type: "rows", tab, items }] : [];
+}
+
+/** The Keep Studio running switch and the last time it found Studio down, on the Studio tab. */
+function keeperBlock() {
+  if (!CAN_CONTROL || cannotStart()) return null;
+  const watching = keeping();
+  const paused = keeper.on && keeper.paused;
+  const items = [
+    {
+      id: "keep",
+      icon: watching ? "toggle-right" : "toggle-left",
+      ...(keeper.gaveUp ? { dot: "red" } : watching ? { dot: "green" } : paused ? { dot: "yellow" } : {}),
+      title: "Keep Studio running",
+      subtitle: keeper.gaveUp
+        ? `Stopped after ${KEEP_GIVE_UP} failed starts. Tap to try again.`
+        : paused
+          ? "Paused by Stop until the next Start. Tap to resume."
+          : watching
+            ? "Starts Studio again when it goes down."
+            : "Off. Tap to start Studio again when it goes down.",
+      trailing: keeper.gaveUp ? "Stopped" : paused ? "Paused" : watching ? "On" : "Off",
+      action: { extension: "keep" },
+    },
+  ];
+  const down = keeper.downs.at(-1);
+  if (down) {
+    const open = down === outage;
+    const recent = keeper.downs.filter((item) => Date.now() - Date.parse(item.at) < 24 * 60 * MINUTE).length;
+    items.push({
+      id: "last-down",
+      icon: "history",
+      ...(down.gaveUp && !down.started ? { dot: "red" } : open ? { dot: "yellow" } : {}),
+      title: `Studio was down at ${when(down.at)}`,
+      subtitle: label(
+        down.started
+          ? `It was started again at ${when(down.started)}.`
+          : open && control.phase === "starting"
+            ? "Starting it again…"
+            : down.gaveUp
+              ? `Starting it failed ${KEEP_GIVE_UP} times: ${down.error}`
+              : down.error
+                ? `Not started: ${down.error}`
+                : open
+                  ? "It starts again shortly."
+                  : "It came back without the panel.",
+        "Down",
+      ),
+      ...(recent > 1 ? { trailing: `${recent} in 24 h` } : {}),
+    });
+  }
+  return { id: "keeper", type: "rows", tab: "studio", items };
 }
 
 function quotaBlock() {
@@ -1139,7 +1373,10 @@ function documentFor() {
       subtitle: offline ? `Nothing answers at ${studio}.` : `Reading ${studio}`,
       icon: offline ? "plug-connected-x" : "loader2",
     });
-    blocks = [summaryBlock(), ...tabIds.flatMap((tab) => [...controlBlocks(tab), notice(tab), ...(offline ? [buttons(tab)] : [])])];
+    blocks = [
+      summaryBlock(),
+      ...tabIds.flatMap((tab) => [...controlBlocks(tab), notice(tab), tab === "studio" && keeperBlock(), ...(offline ? [buttons(tab)] : [])]),
+    ].filter(Boolean);
   } else if (state.accessOff) {
     const notice = (tab) => ({
       id: `${tab}-notice`,
@@ -1150,7 +1387,7 @@ function documentFor() {
       icon: "lock",
       action: studioLink(),
     });
-    blocks = [summaryBlock(), ...tabIds.flatMap((tab) => [...controlBlocks(tab), notice(tab)]), buttons("studio")];
+    blocks = [summaryBlock(), ...tabIds.flatMap((tab) => [...controlBlocks(tab), notice(tab)]), keeperBlock(), buttons("studio")].filter(Boolean);
   } else {
     blocks = [
       summaryBlock(),
@@ -1163,6 +1400,7 @@ function documentFor() {
       ...libraryBlocks(),
       ...controlBlocks("studio"),
       studioBlock(),
+      keeperBlock(),
       workersBlock(),
       buttons("studio"),
     ].filter(Boolean);
@@ -1236,6 +1474,7 @@ createServer((request, response) => {
         event = JSON.parse(body || "{}");
       } catch {}
       if (event.name === "refresh") refreshAll();
+      else if (event.name === "keep") onKeep();
       else onControl(event.name);
     });
     return;
@@ -1246,4 +1485,5 @@ createServer((request, response) => {
   run("jobs");
   run("status");
   run("workers");
+  keepWatching(10 * SECOND);
 });
