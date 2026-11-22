@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.3.0] - {PR_MERGE_DATE}
+## [0.1.0] - {PR_MERGE_DATE}
 
 - First release: Cozy Studio's jobs in progress, failed batches, jobs to review,
   ChatGPT usage, unorganized Library images and Studio status in a sidebar
@@ -18,4 +18,12 @@
   provider with work against its limit ("ChatGPT 3/8"), with a warning when
   provider dispatch is on hold or the Codex app-server is running. Read from
   Studio's health check every minute while jobs run, every 10 minutes when idle.
+- Start, restart and stop Studio from the panel on Windows. Start runs
+  `bun run scripts/dev.ts` in Studio's folder, which the panel learns from a
+  running Studio, with a hidden console of its own so it keeps running after
+  Ghostex closes. It never starts a second Studio while one runs or its ports
+  are taken. Restart uses Studio's own restart when it can. Stop asks Studio to
+  shut down by itself and ends only Studio's processes if it is still up 15
+  seconds later. Stop and Restart ask first when jobs are running or queued. Open
+  Studio goes to the UI dev server on port 17222 while it runs.
 - Finds Studio on another port through the discovery file Studio writes.

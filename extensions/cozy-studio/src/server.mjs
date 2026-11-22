@@ -1,7 +1,8 @@
 // Cozy Studio's sidebar server. Ghostex starts it while the extension is on and gives it
 // GHOSTEX_API_URL and GHOSTEX_API_TOKEN, which reach the extension API (/api/ext/v1) for this
 // extension only. It reads a running Cozy Studio (https://github.com/gvastethecreator/cozy-studio)
-// on this computer and draws what it is doing in the panel. It never writes to Studio.
+// on this computer and draws what it is doing in the panel. It never changes Studio's jobs,
+// settings or Library; on Windows the panel also starts, restarts and stops Studio on request.
 //
 // Load on Studio stays light. With a Studio that has the jobs summary (after 0.2.0):
 // - studio_jobs with summary: true (about 2 KB) at start, a few seconds after a job changes state,
@@ -12,10 +13,12 @@
 // (studio_jobs, about 200 KB) at start and every 10 minutes, applies Studio's UI event stream to
 // it, and reads provider readiness every 5 minutes and studio_status every 30.
 // Calls go one at a time, each with a 30 s timeout.
-import { readFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { connect } from "node:net";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 const port = Number.parseInt(process.argv[2] ?? "", 10);
 if (!Number.isInteger(port) || port < 1) {
@@ -37,6 +40,9 @@ const FAILED_WINDOW = 24 * 60 * MINUTE;
 const OPEN = new Set(["queued", "running", "needs_review"]);
 /** Job events that change a job's state; job.progress does not. */
 const JOB_CHANGES = new Set(["job.created", "job.running", "job.completed", "job.failed", "job.cancelled"]);
+/** Studio's own defaults, which its launcher also reads from these variables. */
+const API_PORT = Number(process.env.STUDIO_SERVER_PORT) || 17223;
+const UI_PORT = Number(process.env.STUDIO_UI_PORT) || 17222;
 
 // ---------------------------------------------------------------------------------------------
 // Where Studio is
@@ -64,10 +70,12 @@ function studioOrigin() {
       }
     }
   } catch {}
-  return "http://127.0.0.1:17223";
+  return `http://127.0.0.1:${API_PORT}`;
 }
 
 let studio = studioOrigin();
+/** Studio's UI while its dev server answers on UI_PORT; otherwise links go to `studio`, which serves its built UI. */
+let ui = null;
 
 // ---------------------------------------------------------------------------------------------
 // State
@@ -238,6 +246,8 @@ async function syncWorkers() {
         appServer: health.appServer?.running ? { pid: health.appServer.pid ?? null } : null,
       }
     : null;
+  learnCheckout(health?.runtime?.cwd);
+  ui = (await listening(UI_PORT)) ? `http://127.0.0.1:${UI_PORT}` : null;
 }
 
 async function syncStatus() {
@@ -421,11 +431,317 @@ function run(kind) {
   return queue;
 }
 
+const readAll = () => Object.keys(tasks).forEach(run);
+
 let lastRefresh = 0;
 function refreshAll() {
   if (Date.now() - lastRefresh < 20 * SECOND) return;
   lastRefresh = Date.now();
-  for (const kind of Object.keys(tasks)) run(kind);
+  readAll();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Starting, restarting and stopping Studio (Windows)
+//
+// Studio runs from its checkout with `bun run scripts/dev.ts`, which starts the UI dev server
+// (scripts/dev-ui.ts) and the backend (apps/local-server/src/index.ts) and restarts the backend
+// when it exits with Studio's restart code. Ghostex runs this server inside its own job object,
+// so a child would end with Ghostex. Windows' process service (WMI) starts Studio instead: it
+// belongs to no job or terminal, its console window is hidden and its own, so no Ctrl+C from
+// another terminal reaches it, and it keeps running after Ghostex and agent sessions close.
+
+const CAN_CONTROL = process.platform === "win32";
+const control = {
+  /** starting | stopping | restarting, while one runs. */
+  phase: null,
+  /** stop | restart: a tap that would cut jobs in flight, waiting for "anyway". */
+  confirm: null,
+  /** { running, queued }: the jobs the waiting confirmation would cut. */
+  cut: null,
+  /** { action, message } of the last control that failed, shown until the next one. */
+  error: null,
+};
+
+/** The checkout this extension learned from Studio's health check, kept across restarts. */
+const checkoutFile = process.env.GHOSTEX_EXTENSION_DATA_DIR ? join(process.env.GHOSTEX_EXTENSION_DATA_DIR, "studio.json") : null;
+const isCheckout = (root) => typeof root === "string" && existsSync(join(root, "scripts", "dev.ts"));
+// COZY_STUDIO_DIR is for development against another checkout.
+let checkout = process.env.COZY_STUDIO_DIR || readCheckout();
+
+function readCheckout() {
+  try {
+    const { root } = JSON.parse(readFileSync(checkoutFile, "utf8"));
+    return isCheckout(root) ? root : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Studio started with bun run dev works in its checkout and reports it as runtime.cwd. */
+function learnCheckout(cwd) {
+  if (process.env.COZY_STUDIO_DIR || cwd === checkout || !isCheckout(cwd)) return;
+  checkout = cwd;
+  if (!checkoutFile) return;
+  try {
+    mkdirSync(dirname(checkoutFile), { recursive: true });
+    writeFileSync(checkoutFile, JSON.stringify({ root: cwd }));
+  } catch (error) {
+    console.error(`Could not save Studio's folder: ${error.message}`);
+  }
+}
+
+const pause = (delay) => new Promise((resolve) => setTimeout(resolve, delay));
+
+async function waitFor(check, timeout, every = 2 * SECOND) {
+  for (const end = Date.now() + timeout; Date.now() < end; await pause(every)) {
+    if (await check()) return true;
+  }
+  return false;
+}
+
+/** True when something accepts connections on the port, over IPv4 or IPv6. */
+async function listening(port) {
+  for (const host of ["127.0.0.1", "::1"]) {
+    const open = await new Promise((resolve) => {
+      const socket = connect({ host, port });
+      const done = (result) => {
+        socket.destroy();
+        resolve(result);
+      };
+      socket.setTimeout(SECOND, () => done(false));
+      socket.once("connect", () => done(true));
+      socket.once("error", () => done(false));
+    });
+    if (open) return true;
+  }
+  return false;
+}
+
+/** Reads Studio without the scheduler, for the control flows: null when it does not answer. */
+async function peek(path, init = {}) {
+  try {
+    const response = await fetch(`${studioOrigin()}${path}`, { ...init, signal: AbortSignal.timeout(5 * SECOND) });
+    return response.ok ? await response.json().catch(() => ({})) : null;
+  } catch {
+    return null;
+  }
+}
+
+function execText(file, args, env) {
+  return new Promise((resolve, reject) =>
+    execFile(file, args, { windowsHide: true, timeout: 30 * SECOND, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, ...env } }, (error, stdout, stderr) =>
+      error ? reject(new Error(String(stderr || error.message).trim())) : resolve(stdout),
+    ),
+  );
+}
+
+const powershell = (script, env) =>
+  execText("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], env);
+
+/** Listeners on the ports, and every bun, node and cmd process with its parent and command line. */
+const SNAPSHOT = `
+$ports = @($env:CZ_PORTS -split ',' | ForEach-Object { [int]$_ })
+$listeners = @(Get-NetTCPConnection -State Listen -LocalPort $ports -ErrorAction SilentlyContinue | ForEach-Object { @{ port = [int]$_.LocalPort; pid = [int]$_.OwningProcess } })
+$processes = @(Get-CimInstance Win32_Process -Filter "Name='bun.exe' OR Name='node.exe' OR Name='cmd.exe'" | ForEach-Object { @{ pid = [int]$_.ProcessId; parent = [int]$_.ParentProcessId; name = $_.Name; command = [string]$_.CommandLine; created = $_.CreationDate.ToUniversalTime().ToString('o') } })
+@{ listeners = $listeners; processes = $processes } | ConvertTo-Json -Depth 3 -Compress
+`;
+
+/** Starts CZ_CMD in CZ_DIR through WMI, with a hidden console of its own in a new process group. */
+const LAUNCH = `
+$startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0; CreateFlags = [uint32](0x200 -bor 0x10) }
+$result = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $env:CZ_CMD; CurrentDirectory = $env:CZ_DIR; ProcessStartupInformation = $startup }
+@{ code = [int]$result.ReturnValue; pid = [int]$result.ProcessId } | ConvertTo-Json -Compress
+`;
+
+const ROLES = [
+  ["ui", /scripts[\\/]dev-ui\.ts/i],
+  ["launcher", /scripts[\\/]dev\.ts/i],
+  ["server", /apps[\\/]local-server[\\/]src[\\/]index\.ts/i],
+];
+const samePath = (left, right) => left.replace(/[\\/]+$/, "").toLowerCase() === right.replace(/[\\/]+$/, "").toLowerCase();
+
+/**
+ * launcher, server or ui for a process that runs one of Studio's scripts. Launches with a relative
+ * script count (Studio runs them from its checkout); a script named by full path must be in the
+ * checkout this extension knows.
+ */
+function studioRole({ command }) {
+  const role = ROLES.find(([, pattern]) => pattern.test(command))?.[0];
+  if (!role) return null;
+  const root = command.match(/([A-Za-z]:[\\/][^"]*?)[\\/](?:scripts|apps)[\\/]/)?.[1];
+  return !root || (checkout && samePath(root, checkout)) ? role : null;
+}
+
+/** The launcher this server started last, found by PID while it has not bound its ports yet. */
+let launchedPid = null;
+
+/**
+ * Studio's process trees: the top launcher above the backend on apiPort and the UI on UI_PORT, and
+ * the launcher this server started if it has not bound them yet. Other programs on those ports
+ * come back in `foreign` and are never stopped.
+ */
+async function findStudio(apiPort) {
+  const ports = [...new Set([apiPort, UI_PORT])];
+  const snapshot = JSON.parse((await powershell(SNAPSHOT, { CZ_PORTS: ports.join(",") })).trim() || "{}");
+  const processes = new Map((snapshot.processes ?? []).map((proc) => [proc.pid, { ...proc, role: studioRole(proc) }]));
+  const roots = new Map();
+  const held = new Set();
+  const foreign = [];
+  const topOf = (proc) => {
+    // A parent started after its child is a reused PID, not the parent.
+    for (let parent = processes.get(proc.parent); parent?.role === "launcher" && parent.created <= proc.created; parent = processes.get(proc.parent)) proc = parent;
+    return proc;
+  };
+  for (const { port, pid } of snapshot.listeners ?? []) {
+    const proc = processes.get(pid);
+    if (proc?.role !== (port === apiPort ? "server" : "ui")) {
+      if (!foreign.some((item) => item.port === port)) foreign.push({ port, pid, name: proc?.name ?? "another program" });
+      continue;
+    }
+    held.add(port);
+    const top = topOf(proc);
+    roots.set(top.pid, top);
+  }
+  const launched = processes.get(launchedPid);
+  if (launched?.role === "launcher") roots.set(launched.pid, launched);
+  return { roots: [...roots.values()], held: [...held], foreign, processes };
+}
+
+const describe = ({ name, pid }) => `${name} (PID ${pid})`;
+
+/** Jobs a stop would cut: the worker pool's and the jobs summary's, whichever is larger. */
+async function jobsInFlight() {
+  const worker = (await peek("/api/health"))?.worker;
+  const counts = state.jobs?.counts ?? {};
+  return {
+    running: Math.max(worker?.activeWorkerCount ?? 0, counts.running ?? 0),
+    queued: Math.max(worker?.queuedJobs ?? 0, counts.queued ?? 0),
+  };
+}
+
+function bunPath() {
+  const candidates = [process.env.BUN_INSTALL && join(process.env.BUN_INSTALL, "bin", "bun.exe"), join(homedir(), ".bun", "bin", "bun.exe")];
+  return candidates.find((path) => path && existsSync(path)) ?? "bun.exe";
+}
+
+async function startStudio() {
+  if (!checkout) throw new Error("The panel does not know Studio's folder yet. Run Studio once with bun run dev and it learns it.");
+  const origin = studioOrigin();
+  // Never two backends on one Library: anything on Studio's ports, or a Studio process, stops here.
+  if (await peek("/api/health")) throw new Error(`Studio is already running at ${origin}.`);
+  const ports = [...new Set([API_PORT, Number(new URL(origin).port), UI_PORT])];
+  const busy = [];
+  for (const port of ports) if (await listening(port)) busy.push(port);
+  const { processes, roots, foreign } = await findStudio(API_PORT);
+  if (busy.length) {
+    const owner = (port) => foreign.find((item) => item.port === port);
+    throw new Error(busy.map((port) => `Port ${port} is in use${owner(port) ? ` by ${describe(owner(port))}` : ""}.`).join(" "));
+  }
+  // A test Studio with a Library of its own may run beside the user's Studio (README, Development).
+  const running = roots[0] ?? (process.env.COZY_STUDIO_SEPARATE_LIBRARY === "1" ? null : [...processes.values()].find((proc) => proc.role));
+  if (running) throw new Error(`A Studio process is still running: ${describe(running)}. Stop it first.`);
+
+  // COZY_STUDIO_LOG is for development, to keep a test Studio's output out of the checkout.
+  const log = process.env.COZY_STUDIO_LOG || join(checkout, "logs", "dev-restart.log");
+  mkdirSync(dirname(log), { recursive: true });
+  appendFileSync(log, `\n[${new Date().toISOString()}] Cozy Studio extension for Ghostex: bun run scripts/dev.ts\n`);
+  // WMI gives Studio the user's own environment; Studio's variables set here carry over.
+  const settings = Object.entries(process.env)
+    .filter(([key, value]) => (/^STUDIO_/i.test(key) || /^LOCALAPPDATA$/i.test(key)) && !/["%\r\n]/.test(value))
+    .map(([key, value]) => `set "${key}=${value}"&& `)
+    .join("");
+  const command = `cmd.exe /d /s /c "${settings}"${bunPath()}" run "${join(checkout, "scripts", "dev.ts")}" >> "${log}" 2>&1"`;
+  const launched = JSON.parse((await powershell(LAUNCH, { CZ_CMD: command, CZ_DIR: checkout })).trim());
+  if (launched.code !== 0) throw new Error(`Windows did not start Studio (Win32_Process.Create returned ${launched.code}).`);
+  launchedPid = launched.pid;
+  console.error(`Started Studio from ${checkout} (PID ${launched.pid}); its output goes to ${log}`);
+  if (!(await waitFor(async () => !!(await peek("/api/health")), 2 * MINUTE))) {
+    throw new Error(`Studio did not answer within 2 minutes. Its output is in ${log}.`);
+  }
+}
+
+/**
+ * Asks Studio to shut down the way Ctrl+C does (POST /api/updates/stop, newer than 0.2.0), so it
+ * records its interrupted jobs and stops what it started; its launcher then ends the UI. Ends
+ * Studio's process tree only when it is still up 15 seconds later or has no such route.
+ */
+async function stopStudio() {
+  const apiPort = Number(new URL(studioOrigin()).port);
+  const { roots, held, foreign } = await findStudio(apiPort);
+  const down = async () => !(await peek("/api/health")) && !(await Promise.all(held.map(listening))).some(Boolean);
+  const asked = await peek("/api/updates/stop", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+  if (asked && (await waitFor(down, 15 * SECOND, SECOND))) {
+    console.error("Studio stopped itself");
+    state.connection = "offline";
+    stopFollowing();
+    return;
+  }
+  if (!roots.length) {
+    throw new Error(foreign.length ? `${describe(foreign[0])} holds port ${foreign[0].port}. It is not Studio, so it was left running.` : "No Studio process was found.");
+  }
+  console.error(asked ? "Studio was still up 15 s after it was asked to stop" : "This Studio cannot stop itself");
+  for (const root of roots) {
+    console.error(`Stopping Studio's process tree under ${describe(root)}`);
+    // /T takes the launcher's children: the UI, the backend and anything the backend started.
+    await execText("taskkill.exe", ["/PID", String(root.pid), "/T", "/F"]).catch((error) => console.error(`taskkill ${root.pid}: ${error.message}`));
+  }
+  const freed = await waitFor(async () => !(await Promise.all(held.map(listening))).some(Boolean), 30 * SECOND, SECOND);
+  if (!freed) throw new Error(`Studio's ports (${held.join(", ")}) are still in use 30 seconds after stopping it.`);
+  state.connection = "offline";
+  stopFollowing();
+}
+
+/** Studio's managed restart when its launcher offers one; otherwise a stop and a start. */
+async function restartStudio(confirmed) {
+  const updates = confirmed ? null : await peek("/api/updates");
+  if (updates?.phase === "updating") throw new Error("Studio is installing an update and restarts by itself when it is done.");
+  if (updates?.canRestart) {
+    const restarted = await peek("/api/updates/restart", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+    if (!restarted) throw new Error("Studio refused to restart. Try again when its jobs finish.");
+    const back = await waitFor(async () => {
+      const now = await peek("/api/updates");
+      return !!now && now.instanceId !== updates.instanceId;
+    }, 2 * MINUTE);
+    if (!back) throw new Error("Studio did not come back within 2 minutes after restarting.");
+    return;
+  }
+  if (!checkout) throw new Error("This Studio cannot restart itself and the panel does not know its folder to start it again.");
+  await stopStudio();
+  await startStudio();
+}
+
+const PHASES = { start: "starting", stop: "stopping", restart: "restarting" };
+
+/** A tap on Start, Stop, Restart, or on the confirmation's "anyway" (confirm) or Cancel. */
+async function onControl(name) {
+  if (!CAN_CONTROL || control.phase) return;
+  const confirmed = name === "confirm";
+  const action = confirmed ? control.confirm : name;
+  control.confirm = null;
+  control.error = null;
+  if (!PHASES[action]) return render();
+  control.phase = PHASES[action];
+  render();
+  try {
+    if (action !== "start" && !confirmed) {
+      const jobs = await jobsInFlight();
+      if (jobs.running || jobs.queued) {
+        control.confirm = action;
+        control.cut = jobs;
+        return;
+      }
+    }
+    if (action === "start") await startStudio();
+    else if (action === "stop") await stopStudio();
+    else await restartStudio(confirmed);
+  } catch (error) {
+    control.error = { action, message: error.message };
+    console.error(`${action}: ${error.message}`);
+  } finally {
+    control.phase = null;
+    if (!control.confirm) readAll();
+    render();
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -433,7 +749,7 @@ function refreshAll() {
 
 const studioLink = (query = {}) => {
   const search = new URLSearchParams(query).toString();
-  return { openUrl: `${studio}/${search ? `?${search}` : ""}` };
+  return { openUrl: `${ui ?? studio}/${search ? `?${search}` : ""}` };
 };
 /** Studio after 0.2.0 opens a batch or a job from a link; older ones open the workspace. */
 const groupLink = (group) =>
@@ -450,7 +766,10 @@ function summaryBlock() {
   const failed = (state.jobs?.recentFailures ?? []).reduce((sum, group) => sum + group.failed, 0);
   let dot = "gray";
   let subtitle = "Idle";
-  if (state.connection === "connecting") subtitle = "Connecting…";
+  if (control.phase) {
+    dot = "blue";
+    subtitle = PHASE_TITLES[control.phase];
+  } else if (state.connection === "connecting") subtitle = "Connecting…";
   else if (state.connection === "offline") subtitle = "Not running";
   else if (state.accessOff) {
     dot = "yellow";
@@ -477,9 +796,78 @@ function summaryBlock() {
         subtitle,
         ...(state.slow ? { badge: "slow" } : {}),
         action: studioLink(),
+        menu: [{ title: "Open Studio", icon: "external-link", action: studioLink() }, ...controlButtons().map(({ title, icon, action }) => ({ title, icon, action }))],
       },
     ],
   };
+}
+
+const PHASE_TITLES = { starting: "Starting Studio…", stopping: "Stopping Studio…", restarting: "Restarting Studio…" };
+const online = () => state.connection === "online";
+
+/** Why the panel cannot start Studio, or null when it can. */
+function cannotStart() {
+  if (!CAN_CONTROL) return "Start and Stop work on Windows only.";
+  if (!checkout) return "Then the panel knows its folder.";
+  return null;
+}
+
+/** Start while Studio is down; Restart and Stop while it runs. None while a control runs or waits. */
+function controlButtons() {
+  if (!CAN_CONTROL || control.phase || control.confirm) return [];
+  if (!online()) return cannotStart() ? [] : [{ title: "Start Studio", icon: "player-play", style: "primary", action: { extension: "start" } }];
+  return [
+    { title: "Restart", icon: "rotate-clockwise", action: { extension: "restart" } },
+    { title: "Stop", icon: "player-stop", action: { extension: "stop" } },
+  ];
+}
+
+/** What a control is doing, the confirmation it waits for, or why it failed. Shown on every tab. */
+function controlBlocks(tab) {
+  if (control.phase) {
+    const subtitle = { starting: "Studio answers in up to 2 minutes.", stopping: "Studio is shutting down.", restarting: "Studio is back in up to 2 minutes." }[control.phase];
+    return [{ id: `${tab}-control`, type: "rows", tab, items: [{ id: "phase", icon: "loader2", dot: "blue", title: PHASE_TITLES[control.phase], subtitle }] }];
+  }
+  if (control.confirm) {
+    const { running = 0, queued = 0 } = control.cut ?? {};
+    const jobs = [running && `${running} running`, queued && `${queued} queued`].filter(Boolean).join(" · ");
+    const stop = control.confirm === "stop";
+    return [
+      {
+        id: `${tab}-control`,
+        type: "rows",
+        tab,
+        items: [
+          {
+            id: "confirm",
+            icon: "alert-triangle",
+            dot: "yellow",
+            title: stop ? "Stop Studio?" : "Restart Studio?",
+            subtitle: "They rerun and can spend usage.",
+            trailing: jobs,
+          },
+        ],
+      },
+      {
+        id: `${tab}-confirm`,
+        type: "buttons",
+        tab,
+        items: [
+          { title: stop ? "Stop anyway" : "Restart anyway", icon: stop ? "player-stop" : "rotate-clockwise", action: { extension: "confirm" } },
+          { title: "Keep running", icon: "x", style: "primary", action: { extension: "cancel" } },
+        ],
+      },
+    ];
+  }
+  const items = [];
+  if (control.error) {
+    const verb = { start: "start", stop: "stop", restart: "restart" }[control.error.action];
+    items.push({ id: "error", icon: "alert-triangle", dot: "red", title: `Could not ${verb} Studio`, subtitle: label(control.error.message, "Unknown error") });
+  }
+  if (CAN_CONTROL && !online() && state.connection !== "connecting" && cannotStart()) {
+    items.push({ id: "how", icon: "info-circle", title: "Run Studio once with bun run dev", subtitle: cannotStart() });
+  }
+  return items.length ? [{ id: `${tab}-control`, type: "rows", tab, items }] : [];
 }
 
 function quotaBlock() {
@@ -726,15 +1114,12 @@ function workersBlock() {
   return { id: "workers", type: "rows", tab: "studio", title: "Workers", items };
 }
 
-const buttons = (tab) => ({
-  id: `${tab}-buttons`,
-  type: "buttons",
-  tab,
-  items: [
-    { title: "Open Studio", icon: "external-link", style: "primary", action: studioLink() },
-    { title: "Refresh", icon: "refresh", action: { extension: "refresh" } },
-  ],
-});
+/** Open and Refresh on every tab; the Studio tab adds Restart and Stop, or Start while Studio is down. */
+const buttons = (tab) => {
+  const controls = tab === "studio" || !online() ? controlButtons() : [];
+  const open = online() ? [{ title: "Open Studio", icon: "external-link", style: "primary", action: studioLink() }] : [];
+  return { id: `${tab}-buttons`, type: "buttons", tab, items: [...open, ...controls, { title: "Refresh", icon: "refresh", action: { extension: "refresh" } }] };
+};
 
 function documentFor() {
   const tabs = [
@@ -742,6 +1127,7 @@ function documentFor() {
     { id: "library", title: "Library", icon: "books" },
     { id: "studio", title: "Studio", icon: "heart-rate-monitor" },
   ];
+  const tabIds = tabs.map((tab) => tab.id);
   let blocks;
   if (state.connection === "offline" || state.connection === "connecting") {
     const offline = state.connection === "offline";
@@ -750,11 +1136,10 @@ function documentFor() {
       type: "empty",
       tab,
       title: offline ? "Cozy Studio is not running" : "Connecting to Cozy Studio…",
-      subtitle: offline ? `Nothing answers at ${studio}. Start Studio and this panel follows it within 30 seconds.` : `Reading ${studio}`,
+      subtitle: offline ? `Nothing answers at ${studio}.` : `Reading ${studio}`,
       icon: offline ? "plug-connected-x" : "loader2",
-      ...(offline ? { action: { extension: "refresh" } } : {}),
     });
-    blocks = [summaryBlock(), notice("jobs"), notice("library"), notice("studio")];
+    blocks = [summaryBlock(), ...tabIds.flatMap((tab) => [...controlBlocks(tab), notice(tab), ...(offline ? [buttons(tab)] : [])])];
   } else if (state.accessOff) {
     const notice = (tab) => ({
       id: `${tab}-notice`,
@@ -765,9 +1150,22 @@ function documentFor() {
       icon: "lock",
       action: studioLink(),
     });
-    blocks = [summaryBlock(), notice("jobs"), notice("library"), notice("studio")];
+    blocks = [summaryBlock(), ...tabIds.flatMap((tab) => [...controlBlocks(tab), notice(tab)]), buttons("studio")];
   } else {
-    blocks = [summaryBlock(), quotaBlock(), activeBlock(), attentionBlock(), buttons("jobs"), ...libraryBlocks(), studioBlock(), workersBlock(), buttons("studio")].filter(Boolean);
+    blocks = [
+      summaryBlock(),
+      ...controlBlocks("jobs"),
+      quotaBlock(),
+      activeBlock(),
+      attentionBlock(),
+      buttons("jobs"),
+      ...controlBlocks("library"),
+      ...libraryBlocks(),
+      ...controlBlocks("studio"),
+      studioBlock(),
+      workersBlock(),
+      buttons("studio"),
+    ].filter(Boolean);
   }
   return { schema: 1, title: "Cozy Studio", tabs, blocks };
 }
@@ -838,6 +1236,7 @@ createServer((request, response) => {
         event = JSON.parse(body || "{}");
       } catch {}
       if (event.name === "refresh") refreshAll();
+      else onControl(event.name);
     });
     return;
   }

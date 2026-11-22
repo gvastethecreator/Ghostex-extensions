@@ -3,9 +3,9 @@
 See what your local [Cozy Studio](https://github.com/gvastethecreator/cozy-studio)
 is doing without leaving Ghostex: image jobs in progress, failed batches, jobs
 to review, your ChatGPT usage and the Library images that still have no tags or
-collection. Ghostex draws it with its own rows, so it matches both themes and
-also shows on the Ghostex phone app. Needs Ghostex 11.8 or newer and a running
-Cozy Studio on this computer.
+collection. On Windows it also starts, restarts and stops Studio. Ghostex draws
+it with its own rows, so it matches both themes and also shows on the Ghostex
+phone app. Needs Ghostex 11.8 or newer and Cozy Studio on this computer.
 
 ![Jobs tab](metadata/jobs.png)
 
@@ -36,9 +36,45 @@ Cozy Studio on this computer.
     jobs it found at startup waiting) and when the Codex app-server is running,
     because jobs on it spend Codex usage.
 - **Refresh** reads everything again (at most once every 20 seconds).
+- **Start, Restart and Stop** (Windows): the Studio tab and the menu of the
+  Cozy Studio row start Studio while it is down, and restart or stop it while
+  it runs. See [Starting and stopping Studio](#starting-and-stopping-studio).
 
-The extension only reads. It never starts, retries or cancels jobs, changes
-settings or touches Library files.
+Apart from Stop and Restart, which end the jobs Studio has in flight, the
+extension never starts, retries or cancels jobs, changes settings or touches
+Library files.
+
+## Starting and stopping Studio
+
+On Windows, the panel controls a Studio that runs from its Git checkout with
+`bun run dev` (`scripts/dev.ts`):
+
+- **Start** runs `bun run scripts/dev.ts` in Studio's folder through Windows'
+  process service. Studio gets a hidden console of its own, outside Ghostex and
+  any terminal, so it keeps running after Ghostex or an agent session closes,
+  and a Ctrl+C in another terminal does not reach it. Its output goes to
+  `logs\dev-restart.log` in Studio's folder. Start refuses while Studio
+  answers, while anything listens on Studio's ports (17222 and 17223) or while
+  a Studio process still runs, so there are never two Studios on one Library.
+- **Restart** asks Studio to restart itself when its launcher allows it (Studio
+  started with `bun run dev` and no jobs in flight). Otherwise it stops and
+  starts Studio.
+- **Stop** asks Studio to shut down the way Ctrl+C does (`POST
+  /api/updates/stop`, in Studio newer than 0.2.0): it records the jobs it
+  interrupts and stops what it started, and its launcher ends the UI. If Studio
+  is still up 15 seconds later, or has no such route, Stop ends Studio's
+  process tree: the `scripts/dev.ts` launcher above the backend on port 17223
+  and the UI on port 17222, with their children. It finds them by port and
+  command line and never ends another program on those ports.
+- With jobs running or queued, Stop and Restart ask first. Studio runs those
+  jobs again when it starts, which can spend provider usage again.
+- **Open Studio** opens the UI dev server (`http://127.0.0.1:17222`) while it
+  runs, and Studio's backend address otherwise.
+
+The panel learns Studio's folder from a running Studio's health check and keeps
+it in the extension's data folder, so Start appears after Studio has run once
+while the extension was on. On macOS and Linux the panel shows Studio but does
+not start or stop it.
 
 ## Setup
 
@@ -99,8 +135,12 @@ None.
 
 The extension runs a small Node.js server while it is on. The server is not
 sandboxed, and Ghostex shows this when you install the extension. It uses only
-Node.js built-ins and has no dependencies. Besides the network, it reads one
-file: Studio's `server.json`.
+Node.js built-ins and has no dependencies. Besides the network, it reads
+Studio's `server.json` and keeps Studio's folder in its own data folder. To
+start, restart and stop Studio it runs Windows' own tools (PowerShell for the
+process list and the start, `taskkill` for the stop), only when you tap those
+buttons. No Ghostex permission covers this: Ghostex checks permissions on its
+own API and panel actions, and these buttons send the tap back to the server.
 
 ## Development
 
@@ -114,3 +154,10 @@ node tooling/validate.mjs extensions/cozy-studio/ghostex-extension.json
 
 To develop against another Studio, set `COZY_STUDIO_URL` (for example
 `http://127.0.0.1:17300`) in the server's environment. Ghostex does not set it.
+`COZY_STUDIO_DIR` names Studio's folder for Start. `STUDIO_SERVER_PORT`,
+`STUDIO_UI_PORT` and Studio's other `STUDIO_*` variables, and `LOCALAPPDATA`,
+change the ports the panel checks and carry over to the Studio it starts, so a
+test Studio can run with its own ports, data folder and Library. For such a
+test Studio, `COZY_STUDIO_LOG` names its log file, and
+`COZY_STUDIO_SEPARATE_LIBRARY=1` lets Start run while another Studio's
+processes run on other ports; Start still checks its own ports.
