@@ -128,9 +128,14 @@ updates** asks Studio to check again (`POST /api/updates/check`, as Studio's
 Settings do). **Update and restart** appears when Studio says it can update
 (`POST /api/updates/apply`): Studio fast-forwards its checkout, installs
 dependencies and restarts itself through `bun run dev`. Studio refuses while
-jobs are queued or running, or while its checkout has local changes, and the
-block shows its reason instead of the button. With jobs in flight the panel
-also asks first.
+its checkout has local changes, and the block shows its reason instead of the
+button. With jobs queued or running, Studio newer than 0.2.0 offers **Update
+anyway** (`canForceUpdate`). The panel then asks first and says how many jobs
+the update interrupts. When you confirm, it sends `force: true`, and Studio's
+restart puts the running jobs back in the queue. After the restart Studio
+resumes them along with the queued ones. A job that already sent its request
+to ChatGPT goes to Review instead of sending it again. Studio 0.2.0 and older
+refuse while jobs are in flight.
 
 ## Studio's logs
 

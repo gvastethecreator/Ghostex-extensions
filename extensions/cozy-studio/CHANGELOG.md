@@ -37,7 +37,9 @@
 - Stuck jobs: the Jobs tab counts jobs running with no update for 30 minutes
   next to the jobs to review, with buttons that open them in Studio.
 - Updates: the new commits, Check for updates, and Update and restart through
-  Studio's own update, which asks first when jobs are in flight.
+  Studio's own update. With jobs in flight, Update anyway asks first, says how
+  many jobs it interrupts, and Studio requeues and resumes them after the
+  restart.
 - Recent errors from Studio's log, the free space on the Library's disk with
   the database's size and schema version, and what each Agent access level
   lets agents do.

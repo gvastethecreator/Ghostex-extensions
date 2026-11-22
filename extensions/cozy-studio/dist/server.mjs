@@ -772,17 +772,20 @@ async function restartStudio(confirmed) {
 
 /**
  * Studio's own update (/api/updates/apply): it fast-forwards its checkout to the commit it checked,
- * installs dependencies and restarts through its launcher. It refuses while jobs are queued or
- * running, or when the checkout has local changes, and says why in `blocker`.
+ * installs dependencies and restarts through its launcher. It refuses when the checkout has local
+ * changes, and says why in `blocker`. With jobs queued or running it refuses too, unless `force`
+ * (the user confirmed): its restart then requeues running jobs and resumes them with the queued
+ * ones. Studio 0.2.0 and older know no `force` and keep refusing.
  */
-async function updateStudio() {
+async function updateStudio(force) {
   const before = await peek("/api/updates");
   if (!before) throw new Error("Studio is not answering.");
-  if (!before.canUpdate || !before.latestCommit) throw new Error(before.blocker ?? before.error ?? "Check for updates first.");
+  const can = before.canUpdate || (force && before.canForceUpdate);
+  if (!can || !before.latestCommit) throw new Error(before.blocker ?? before.error ?? "Check for updates first.");
   const response = await fetch(`${studioOrigin()}/api/updates/apply`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ commit: before.latestCommit }),
+    body: JSON.stringify({ commit: before.latestCommit, force: !!force }),
     signal: AbortSignal.timeout(30 * SECOND),
   });
   const body = await response.json().catch(() => ({}));
@@ -859,7 +862,7 @@ async function onControl(name) {
       // Keep Studio running must not start again what the user just stopped.
       if (keeper.on && !keeper.paused) setKeeper({ paused: true });
       await stopStudio();
-    } else if (action === "update") await updateStudio();
+    } else if (action === "update") await updateStudio(confirmed);
     else await restartStudio(confirmed);
   } catch (error) {
     control.error = { action, message: error.message };
@@ -1236,6 +1239,8 @@ function controlBlocks(tab) {
     const { running = 0, queued = 0 } = control.cut ?? {};
     const jobs = [running && `${running} running`, queued && `${queued} queued`].filter(Boolean).join(" · ");
     const [title, anyway, icon] = CONFIRMS[control.confirm];
+    // An update stops running jobs and Studio requeues them (Studio newer than 0.2.0).
+    const updating = control.confirm === "update";
     return [
       {
         id: `${tab}-control`,
@@ -1246,8 +1251,10 @@ function controlBlocks(tab) {
             id: "confirm",
             icon: "alert-triangle",
             dot: "yellow",
-            title,
-            subtitle: "They rerun and can spend usage.",
+            title: updating && running ? `${title} It interrupts ${plural(running, "running job")}.` : title,
+            subtitle: updating
+              ? "Running jobs go back to the queue and rerun after the restart; queued jobs wait. A job already sent to ChatGPT goes to Review instead of being sent again."
+              : "They rerun and can spend usage.",
             trailing: jobs,
           },
         ],
@@ -1367,7 +1374,9 @@ function updatesBlocks() {
       icon: "download",
       dot: "yellow",
       title: updates.channel === "releases" ? `Version ${updates.latestVersion} is available` : plural(updates.behind, "new commit"),
-      subtitle: label(updates.blocker ?? (updates.canUpdate ? "Update installs it and restarts Studio." : checked), checked),
+      subtitle: updates.canForceUpdate
+        ? "Jobs are in progress. Update anyway interrupts them; Studio resumes them after the restart."
+        : label(updates.blocker ?? (updates.canUpdate ? "Update installs it and restarts Studio." : checked), checked),
     });
     commits.forEach((commit, index) =>
       items.push({ id: `commit-${index}`, icon: "git-commit", title: label(commit.title, "Commit"), trailing: String(commit.commit).slice(0, 7) }),
@@ -1381,6 +1390,8 @@ function updatesBlocks() {
       ? []
       : [
           ...(updates.canUpdate ? [{ title: "Update and restart", icon: "download", style: "primary", action: { extension: "update" } }] : []),
+          // Jobs in progress are Studio's only reason not to update: the tap asks first, with counts.
+          ...(updates.canForceUpdate ? [{ title: "Update anyway", icon: "download", action: { extension: "update" } }] : []),
           { title: "Check for updates", icon: "refresh", action: { extension: "update-check" } },
         ];
   return [
