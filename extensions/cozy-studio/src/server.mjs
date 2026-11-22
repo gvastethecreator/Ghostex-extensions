@@ -2,8 +2,9 @@
 // GHOSTEX_API_URL and GHOSTEX_API_TOKEN, which reach the extension API (/api/ext/v1) for this
 // extension only. It reads a running Cozy Studio (https://github.com/gvastethecreator/cozy-studio)
 // on this computer and draws what it is doing in the panel. It never changes Studio's jobs,
-// settings or Library; on Windows the panel also starts, restarts and stops Studio on request, and
-// with Keep Studio running on it starts Studio again when Studio goes down.
+// settings or Library; on request it runs Studio's own update, on Windows the panel also starts,
+// restarts and stops Studio, and with Keep Studio running on it starts Studio again when Studio
+// goes down.
 //
 // Load on Studio stays light. With a Studio that has the jobs summary (after 0.2.0):
 // - studio_jobs with summary: true (about 2 KB) at start, a few seconds after a job changes state,
@@ -13,13 +14,14 @@
 // Studio 0.2.0 and older lack the summary, so the server falls back to one full jobs snapshot
 // (studio_jobs, about 200 KB) at start and every 10 minutes, applies Studio's UI event stream to
 // it, and reads provider readiness every 5 minutes and studio_status every 30.
-// Calls go one at a time, each with a 30 s timeout.
+// With any Studio: the update status (/api/updates) and the newest errors (/api/logs?level=error)
+// every 10 minutes, about 1 KB each. Calls go one at a time, each with a 30 s timeout.
 import { execFile } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { connect } from "node:net";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 
 const port = Number.parseInt(process.argv[2] ?? "", 10);
 if (!Number.isInteger(port) || port < 1) {
@@ -103,6 +105,15 @@ const state = {
   syncedAt: null,
   /** Studio's worker pool, from /api/health. */
   workers: null,
+  /** Free space on the Library's disk, database size and schema, from /api/health (after 0.2.0). */
+  storage: null,
+  libraryDir: null,
+  /** /api/updates: new commits, whether Studio can update now, and why not. */
+  updates: null,
+  /** A tap on Check for updates is fetching origin. */
+  checkingUpdates: false,
+  /** The newest errors in Studio's log, newest first. */
+  errors: null,
   /**
    * Ghostex refuses a whole panel when one action needs a permission the user has not granted, so
    * the agent action is left out after a refusal that names agents.start. Each studio_status read
@@ -247,8 +258,22 @@ async function syncWorkers() {
         appServer: health.appServer?.running ? { pid: health.appServer.pid ?? null } : null,
       }
     : null;
+  state.storage = health?.storage ?? null;
+  state.libraryDir = health?.libraryDir ?? null;
   learnCheckout(health?.runtime?.cwd);
   ui = (await listening(UI_PORT)) ? `http://127.0.0.1:${UI_PORT}` : null;
+  // Once per Studio: where its output goes, so an outage can keep the end of it.
+  if (health?.runtime && staleLog()) findStudioLog().catch((error) => console.error(`Studio's log: ${error.message}`));
+}
+
+async function syncUpdates() {
+  state.updates = await studioFetch("/api/updates");
+}
+
+async function syncErrors() {
+  const logs = await studioFetch("/api/logs?level=error&limit=10");
+  // Studio 0.2.0 and older ignore the filter and send their newest 300 logs.
+  state.errors = (Array.isArray(logs) ? logs : []).filter((log) => log.level === "error").slice(0, 10);
 }
 
 async function syncStatus() {
@@ -259,6 +284,7 @@ async function syncStatus() {
     latestVersion: status.update?.latestVersion ?? null,
     channel: status.update?.channel ?? null,
     accessLabel: status.mcpAccessLabel ?? null,
+    access: status.mcpAccess ?? null,
     libraryWritable: status.health?.library?.writable ?? null,
     projectPath: status.health?.runtime?.cwd ?? null,
     unorganized: status.unorganized ?? { total: 0, workspaces: [] },
@@ -278,6 +304,7 @@ function applyEvent(event) {
   }
   if (!event.type?.startsWith("job.") || !event.payload?.id) return false;
   if (JOB_CHANGES.has(event.type)) soon("workers", AFTER_JOB_CHANGE);
+  if (event.type === "job.failed") soon("errors", 10 * SECOND);
   if (state.api === "summary") {
     if (JOB_CHANGES.has(event.type)) soon("jobs", AFTER_JOB_CHANGE);
     return false;
@@ -363,7 +390,7 @@ function keepFollowing() {
 const timers = new Map();
 let queue = Promise.resolve();
 /** Kinds that read Studio over plain HTTP, which does not check Agent access, so they skip while it is off. */
-const PLAIN_HTTP = new Set(["readiness", "workers"]);
+const PLAIN_HTTP = new Set(["readiness", "workers", "updates", "errors"]);
 
 const tasks = {
   jobs: { run: syncJobs, every: () => 10 * MINUTE },
@@ -378,6 +405,13 @@ const tasks = {
     run: () => (state.accessOff ? "skipped" : syncWorkers()),
     every: () => (state.workers?.active || state.workers?.queued ? MINUTE : 10 * MINUTE),
   },
+  // About 1 KB each. Studio checks origin for updates at start and when its UI asks; this reads the result.
+  // While Studio checks or installs, again in 15 s so the result shows soon.
+  updates: {
+    run: () => (state.accessOff ? "skipped" : syncUpdates()),
+    every: () => (["checking", "updating", "restarting"].includes(state.updates?.phase) ? 15 * SECOND : 10 * MINUTE),
+  },
+  errors: { run: () => (state.accessOff ? "skipped" : syncErrors()), every: () => 10 * MINUTE },
 };
 
 function schedule(kind, delay) {
@@ -410,6 +444,7 @@ function run(kind) {
       if (error instanceof StudioOffline) {
         if (state.connection !== "offline") console.error(`Cozy Studio is not answering at ${studio}`);
         state.connection = "offline";
+        if (studioLog) studioLog.stale = true;
         // The next Studio may be an older or newer one.
         state.api = null;
         stopFollowing();
@@ -534,9 +569,12 @@ async function peek(path, init = {}) {
 
 function execText(file, args, env) {
   return new Promise((resolve, reject) =>
-    execFile(file, args, { windowsHide: true, timeout: 30 * SECOND, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, ...env } }, (error, stdout, stderr) =>
-      error ? reject(new Error(String(stderr || error.message).trim())) : resolve(stdout),
-    ),
+    execFile(file, args, { windowsHide: true, timeout: 30 * SECOND, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, ...env } }, (error, stdout, stderr) => {
+      if (!error) return resolve(stdout);
+      // error.message repeats the whole command line, which for PowerShell is a long encoded script.
+      const name = file.replace(/\.exe$/i, "");
+      reject(new Error(error.killed ? `${name} did not finish within 30 seconds. The computer may be busy; try again.` : String(stderr).trim() || `${name} failed (exit code ${error.code}).`));
+    }),
   );
 }
 
@@ -732,13 +770,69 @@ async function restartStudio(confirmed) {
   await startStudio();
 }
 
-const PHASES = { start: "starting", stop: "stopping", restart: "restarting" };
+/**
+ * Studio's own update (/api/updates/apply): it fast-forwards its checkout to the commit it checked,
+ * installs dependencies and restarts through its launcher. It refuses while jobs are queued or
+ * running, or when the checkout has local changes, and says why in `blocker`.
+ */
+async function updateStudio() {
+  const before = await peek("/api/updates");
+  if (!before) throw new Error("Studio is not answering.");
+  if (!before.canUpdate || !before.latestCommit) throw new Error(before.blocker ?? before.error ?? "Check for updates first.");
+  const response = await fetch(`${studioOrigin()}/api/updates/apply`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ commit: before.latestCommit }),
+    signal: AbortSignal.timeout(30 * SECOND),
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(body.error ?? `Studio refused the update (HTTP ${response.status}).`);
+  // Installing dependencies may take Studio up to 5 minutes before it restarts.
+  let failed = null;
+  const back = await waitFor(
+    async () => {
+      const now = await peek("/api/updates");
+      if (now?.instanceId === before.instanceId && now.phase === "error") failed = now.error ?? "The update failed.";
+      return !!failed || (!!now && now.instanceId !== before.instanceId);
+    },
+    6 * MINUTE,
+    3 * SECOND,
+  );
+  if (failed) throw new Error(failed);
+  if (!back) throw new Error("Studio did not come back within 6 minutes after updating.");
+}
 
-/** A tap on Start, Stop, Restart, or on the confirmation's "anyway" (confirm) or Cancel. */
+/** Check for updates: Studio fetches origin and compares (POST /api/updates/check, as its UI does). */
+async function checkUpdates() {
+  if (state.checkingUpdates || state.connection !== "online") return;
+  state.checkingUpdates = true;
+  render();
+  try {
+    const response = await fetch(`${studioOrigin()}/api/updates/check`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+      signal: AbortSignal.timeout(90 * SECOND),
+    });
+    if (response.ok) state.updates = await response.json();
+    else console.error(`Check for updates: HTTP ${response.status}`);
+  } catch (error) {
+    console.error(`Check for updates: ${error.message}`);
+  } finally {
+    state.checkingUpdates = false;
+    render();
+  }
+}
+
+const PHASES = { start: "starting", stop: "stopping", restart: "restarting", update: "updating" };
+
+/** A tap on Start, Stop, Restart, Update, or on the confirmation's "anyway" (confirm) or Cancel. */
 async function onControl(name) {
-  if (!CAN_CONTROL || control.phase) return;
+  if (control.phase) return;
   const confirmed = name === "confirm";
   const action = confirmed ? control.confirm : name;
+  // Start, Stop and Restart run Windows' tools; Update is Studio's own and works anywhere.
+  if (!CAN_CONTROL && action !== "update" && name !== "cancel") return;
   control.confirm = null;
   control.error = null;
   if (!PHASES[action]) return render();
@@ -765,7 +859,8 @@ async function onControl(name) {
       // Keep Studio running must not start again what the user just stopped.
       if (keeper.on && !keeper.paused) setKeeper({ paused: true });
       await stopStudio();
-    } else await restartStudio(confirmed);
+    } else if (action === "update") await updateStudio();
+    else await restartStudio(confirmed);
   } catch (error) {
     control.error = { action, message: error.message };
     console.error(`${action}: ${error.message}`);
@@ -869,7 +964,7 @@ async function keepRound() {
 
   const now = Date.now();
   if (!outage) {
-    outage = { at: missedAt };
+    outage = { at: missedAt, log: saveOutageLog(missedAt) };
     keeper.downs.push(outage);
     keeper.downs = keeper.downs.slice(-DOWNS_KEPT);
     console.error(`Studio was down at ${missedAt}`);
@@ -922,6 +1017,121 @@ function onKeep() {
   setKeeper({ on, paused: false, gaveUp: false });
   render();
   keepWatching(on ? 5 * SECOND : KEEP_EVERY);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Studio's logs
+//
+// Studio's output goes where its launch command sends it: logs\dev-restart.log for a Studio this
+// panel started, or the file in a command such as `cmd /c "bun run scripts/dev.ts > x.log"`. The
+// panel reads that command once per Studio (Windows). When Keep Studio running finds Studio down,
+// it copies the end of that output and of Studio's own error log (.studio\logs\errors.log in the
+// Library) to outages\ in the extension's folder, before a new start writes over the picture. The
+// panel opens these files with the default app and folders in Explorer.
+
+/**
+ * { origin, path, stale }: the running Studio's output file, or path null when its command names
+ * none. It turns stale when Studio stops answering, and is read again when Studio answers.
+ */
+let studioLog = null;
+const staleLog = () => !studioLog || studioLog.stale || studioLog.origin !== studio;
+const REDIRECT = />>?\s*"?([^"<>|&]+?\.log)\b/i;
+const OUTAGE_LOGS_KEPT = 100;
+
+let findingLog = null;
+/** One look at a time: the process list can take seconds on a busy computer. */
+function findStudioLog() {
+  findingLog ??= lookForStudioLog().finally(() => (findingLog = null));
+  return findingLog;
+}
+
+async function lookForStudioLog() {
+  const origin = studio;
+  let path = null;
+  if (CAN_CONTROL) {
+    const { roots, processes } = await findStudio(Number(new URL(origin).port));
+    for (const root of roots) {
+      // The launcher, or the shell above it, carries the redirection.
+      for (let proc = root, depth = 0; proc && !path && depth < 4; proc = processes.get(proc.parent), depth += 1) {
+        const file = proc.command.match(REDIRECT)?.[1]?.trim();
+        if (file) path = isAbsolute(file) ? file : join(checkout ?? "", file);
+      }
+    }
+  }
+  studioLog = { origin, path };
+}
+
+const studioLogsFolder = () => (state.libraryDir ? join(state.libraryDir, ".studio", "logs") : null);
+
+/** The last `bytes` of a file, or a line saying why it could not be read. */
+function tail(path, bytes) {
+  try {
+    const fd = openSync(path, "r");
+    try {
+      const { size } = fstatSync(fd);
+      const length = Math.min(bytes, size);
+      const buffer = Buffer.alloc(length);
+      readSync(fd, buffer, 0, length, size - length);
+      return `${size > length ? "[…]\n" : ""}${buffer.toString("utf8")}`;
+    } finally {
+      closeSync(fd);
+    }
+  } catch (error) {
+    return `(could not read it: ${error.message})`;
+  }
+}
+
+/** Keeps the end of the logs of a Studio found down. Returns the copy's path, or null. */
+function saveOutageLog(at) {
+  if (!dataDir) return null;
+  const folder = join(dataDir, "outages");
+  const parts = [`Cozy Studio was found down at ${at}.`];
+  if (studioLog?.path) parts.push("", `--- The end of Studio's output, ${studioLog.path}:`, tail(studioLog.path, 64 * 1024));
+  else parts.push("", "--- Studio's launch command named no output file, so its output was not kept.");
+  const errors = studioLogsFolder() && join(studioLogsFolder(), "errors.log");
+  if (errors && existsSync(errors)) parts.push("", `--- The end of Studio's error log, ${errors}:`, tail(errors, 16 * 1024));
+  try {
+    mkdirSync(folder, { recursive: true });
+    const file = join(folder, `${at.replace(/[:.]/g, "-")}.log`);
+    writeFileSync(file, `${parts.join("\n")}\n`);
+    for (const old of readdirSync(folder).sort().slice(0, -OUTAGE_LOGS_KEPT)) rmSync(join(folder, old), { force: true });
+    return file;
+  } catch (error) {
+    console.error(`Could not keep the outage's log: ${error.message}`);
+    return null;
+  }
+}
+
+/** Opens a file with its default app, or a folder in the file manager. */
+function openPath(path) {
+  const [file, args] =
+    process.platform === "win32" ? ["explorer.exe", [path]] : process.platform === "darwin" ? ["open", [path]] : ["xdg-open", [path]];
+  // Explorer exits with 1 even after it opened the file.
+  execFile(file, args, () => {});
+}
+
+/** Stamp of an outage, for its row's action name. */
+const outageStamp = (down) => down.at.replace(/[:.]/g, "-");
+
+/** A tap on Open Studio's log, Open the logs folder, or an outage row. */
+async function onLog(name) {
+  control.error = null;
+  let path = null;
+  if (name === "log-current") {
+    if (state.connection === "online" && staleLog()) await findStudioLog().catch(() => {});
+    path = studioLog?.path && existsSync(studioLog.path) ? studioLog.path : null;
+    if (!path) path = studioLogsFolder() && existsSync(studioLogsFolder()) ? studioLogsFolder() : null;
+  } else if (name === "log-folder") {
+    path = studioLogsFolder() && existsSync(studioLogsFolder()) ? studioLogsFolder() : null;
+  } else {
+    const down = keeper.downs.find((item) => `log-down-${outageStamp(item)}` === name);
+    path = down?.log && existsSync(down.log) ? down.log : null;
+  }
+  if (path) {
+    console.error(`Opening ${path}`);
+    openPath(path);
+  } else control.error = { action: "log", message: "The panel has no such log on this computer." };
+  render();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -985,7 +1195,13 @@ function summaryBlock() {
   };
 }
 
-const PHASE_TITLES = { starting: "Starting Studio…", stopping: "Stopping Studio…", restarting: "Restarting Studio…" };
+const PHASE_TITLES = { starting: "Starting Studio…", stopping: "Stopping Studio…", restarting: "Restarting Studio…", updating: "Updating Studio…" };
+/** The confirmation of a control that would cut jobs in flight: title, "anyway" button, its icon. */
+const CONFIRMS = {
+  stop: ["Stop Studio?", "Stop anyway", "player-stop"],
+  restart: ["Restart Studio?", "Restart anyway", "rotate-clockwise"],
+  update: ["Update Studio?", "Update anyway", "download"],
+};
 const online = () => state.connection === "online";
 
 /** Why the panel cannot start Studio, or null when it can. */
@@ -1008,13 +1224,18 @@ function controlButtons() {
 /** What a control is doing, the confirmation it waits for, or why it failed. Shown on every tab. */
 function controlBlocks(tab) {
   if (control.phase) {
-    const subtitle = { starting: "Studio answers in up to 2 minutes.", stopping: "Studio is shutting down.", restarting: "Studio is back in up to 2 minutes." }[control.phase];
+    const subtitle = {
+      starting: "Studio answers in up to 2 minutes.",
+      stopping: "Studio is shutting down.",
+      restarting: "Studio is back in up to 2 minutes.",
+      updating: "Studio installs it and restarts in up to 5 minutes.",
+    }[control.phase];
     return [{ id: `${tab}-control`, type: "rows", tab, items: [{ id: "phase", icon: "loader2", dot: "blue", title: PHASE_TITLES[control.phase], subtitle }] }];
   }
   if (control.confirm) {
     const { running = 0, queued = 0 } = control.cut ?? {};
     const jobs = [running && `${running} running`, queued && `${queued} queued`].filter(Boolean).join(" · ");
-    const stop = control.confirm === "stop";
+    const [title, anyway, icon] = CONFIRMS[control.confirm];
     return [
       {
         id: `${tab}-control`,
@@ -1025,7 +1246,7 @@ function controlBlocks(tab) {
             id: "confirm",
             icon: "alert-triangle",
             dot: "yellow",
-            title: stop ? "Stop Studio?" : "Restart Studio?",
+            title,
             subtitle: "They rerun and can spend usage.",
             trailing: jobs,
           },
@@ -1036,7 +1257,7 @@ function controlBlocks(tab) {
         type: "buttons",
         tab,
         items: [
-          { title: stop ? "Stop anyway" : "Restart anyway", icon: stop ? "player-stop" : "rotate-clockwise", action: { extension: "confirm" } },
+          { title: anyway, icon, action: { extension: "confirm" } },
           { title: "Keep running", icon: "x", style: "primary", action: { extension: "cancel" } },
         ],
       },
@@ -1044,8 +1265,8 @@ function controlBlocks(tab) {
   }
   const items = [];
   if (control.error) {
-    const verb = { start: "start", stop: "stop", restart: "restart" }[control.error.action];
-    items.push({ id: "error", icon: "alert-triangle", dot: "red", title: `Could not ${verb} Studio`, subtitle: label(control.error.message, "Unknown error") });
+    const title = control.error.action === "log" ? "Could not open the log" : `Could not ${control.error.action} Studio`;
+    items.push({ id: "error", icon: "alert-triangle", dot: "red", title, subtitle: label(control.error.message, "Unknown error") });
   }
   if (CAN_CONTROL && !online() && state.connection !== "connecting" && cannotStart()) {
     items.push({ id: "how", icon: "info-circle", title: "Run Studio once with bun run dev", subtitle: cannotStart() });
@@ -1053,7 +1274,7 @@ function controlBlocks(tab) {
   return items.length ? [{ id: `${tab}-control`, type: "rows", tab, items }] : [];
 }
 
-/** The Keep Studio running switch and the last time it found Studio down, on the Studio tab. */
+/** The Keep Studio running switch, on the Studio tab. */
 function keeperBlock() {
   if (!CAN_CONTROL || cannotStart()) return null;
   const watching = keeping();
@@ -1075,33 +1296,115 @@ function keeperBlock() {
       action: { extension: "keep" },
     },
   ];
-  const down = keeper.downs.at(-1);
-  if (down) {
-    const open = down === outage;
-    const recent = keeper.downs.filter((item) => Date.now() - Date.parse(item.at) < 24 * 60 * MINUTE).length;
-    items.push({
-      id: "last-down",
-      icon: "history",
-      ...(down.gaveUp && !down.started ? { dot: "red" } : open ? { dot: "yellow" } : {}),
-      title: `Studio was down at ${when(down.at)}`,
-      subtitle: label(
-        down.started
-          ? `It was started again at ${when(down.started)}.`
-          : open && control.phase === "starting"
-            ? "Starting it again…"
-            : down.gaveUp
-              ? `Starting it failed ${KEEP_GIVE_UP} times: ${down.error}`
-              : down.error
-                ? `Not started: ${down.error}`
-                : open
-                  ? "It starts again shortly."
-                  : "It came back without the panel.",
-        "Down",
-      ),
-      ...(recent > 1 ? { trailing: `${recent} in 24 h` } : {}),
-    });
-  }
   return { id: "keeper", type: "rows", tab: "studio", items };
+}
+
+/** What became of an outage. */
+function outageOutcome(down) {
+  const open = down === outage;
+  if (down.started) {
+    const minutes = Math.round((Date.parse(down.started) - Date.parse(down.at)) / MINUTE);
+    return `Started again at ${when(down.started)}${minutes >= 1 ? `, ${plural(minutes, "minute")} later` : ""}.`;
+  }
+  if (open && control.phase === "starting") return "Starting it again…";
+  if (down.gaveUp) return `Starting it failed ${KEEP_GIVE_UP} times: ${down.error}`;
+  if (down.error) return `Not started: ${down.error}`;
+  return open ? "It starts again shortly." : "It came back without the panel.";
+}
+
+/** Each time Keep Studio running found Studio down, newest first; a row opens the logs kept then. */
+function outagesBlock() {
+  if (!CAN_CONTROL || !keeper.downs.length) return null;
+  const recent = keeper.downs.filter((down) => Date.now() - Date.parse(down.at) < 24 * 60 * MINUTE).length;
+  return {
+    id: "outages",
+    type: "rows",
+    tab: "studio",
+    title: recent ? `Studio was down · ${recent} in 24 h` : "Studio was down",
+    show: 3,
+    items: keeper.downs
+      .slice(-20)
+      .reverse()
+      .map((down) => {
+        const open = { extension: `log-down-${outageStamp(down)}` };
+        return {
+          id: `down-${outageStamp(down)}`,
+          icon: "history",
+          ...(down.gaveUp && !down.started ? { dot: "red" } : down === outage ? { dot: "yellow" } : {}),
+          title: `Down at ${when(down.at)}`,
+          subtitle: label(outageOutcome(down), "Down"),
+          ...(down.log ? { action: open, menu: [{ title: "Open the logs kept then", icon: "file-text", action: open }] } : {}),
+        };
+      }),
+  };
+}
+
+/** Studio's output and its logs folder. */
+function logButtons() {
+  const items = [];
+  if (studioLog?.path || state.libraryDir) items.push({ title: "Studio's log", icon: "file-text", action: { extension: "log-current" } });
+  if (state.libraryDir) items.push({ title: "Logs folder", icon: "folder", action: { extension: "log-folder" } });
+  return items.length ? { id: "log-buttons", type: "buttons", tab: "studio", items } : null;
+}
+
+/** New commits, Studio's reason when it cannot update now, and Check and Update. */
+function updatesBlocks() {
+  const updates = state.updates;
+  if (!updates) return [];
+  const items = [];
+  const checked = updates.checkedAt ? `Checked at ${when(updates.checkedAt)}.` : "Not checked yet.";
+  const working = ["updating", "restarting", "checking"].includes(updates.phase) || state.checkingUpdates;
+  if (updates.phase === "updating" || updates.phase === "restarting") {
+    items.push({ id: "update", icon: "loader2", dot: "blue", title: "Updating Studio…", subtitle: "Studio restarts by itself when it is done." });
+  } else if (working) {
+    items.push({ id: "update", icon: "loader2", title: "Checking for updates…", subtitle: "Studio asks its Git remote." });
+  } else if (updates.error) {
+    items.push({ id: "update", icon: "alert-triangle", dot: "red", title: "Could not check for updates", subtitle: label(updates.error, "Unknown error") });
+  } else if (updates.behind > 0) {
+    const commits = updates.commits ?? [];
+    items.push({
+      id: "update",
+      icon: "download",
+      dot: "yellow",
+      title: updates.channel === "releases" ? `Version ${updates.latestVersion} is available` : plural(updates.behind, "new commit"),
+      subtitle: label(updates.blocker ?? (updates.canUpdate ? "Update installs it and restarts Studio." : checked), checked),
+    });
+    commits.forEach((commit, index) =>
+      items.push({ id: `commit-${index}`, icon: "git-commit", title: label(commit.title, "Commit"), trailing: String(commit.commit).slice(0, 7) }),
+    );
+    if (commits.length && updates.behind > commits.length) items.push({ id: "commits-more", icon: "dots", title: `${updates.behind - commits.length} more` });
+  } else {
+    items.push({ id: "update", icon: "circle-check", dot: "green", title: "Studio is up to date", subtitle: checked });
+  }
+  const buttons =
+    working || control.phase || control.confirm
+      ? []
+      : [
+          ...(updates.canUpdate ? [{ title: "Update and restart", icon: "download", style: "primary", action: { extension: "update" } }] : []),
+          { title: "Check for updates", icon: "refresh", action: { extension: "update-check" } },
+        ];
+  return [
+    { id: "updates", type: "rows", tab: "studio", title: "Updates", show: 6, items },
+    ...(buttons.length ? [{ id: "update-buttons", type: "buttons", tab: "studio", items: buttons }] : []),
+  ];
+}
+
+/** The newest errors in Studio's log; one with a job opens it. */
+function errorsBlock() {
+  const errors = state.errors;
+  if (!errors) return null;
+  const items = errors.length
+    ? errors.map((error, index) => ({
+        id: `error-${index}`,
+        icon: "alert-circle",
+        dot: "red",
+        title: label(error.message, "Error"),
+        subtitle: label(`${error.scope}${error.jobId ? " · opens the job" : ""}`, "Studio"),
+        trailing: when(error.createdAt),
+        ...(error.jobId ? { action: studioLink({ job: error.jobId }) } : {}),
+      }))
+    : [{ id: "no-errors", icon: "circle-check", title: "No errors in Studio's log" }];
+  return { id: "errors", type: "rows", tab: "studio", title: "Recent errors", show: 3, items };
 }
 
 function quotaBlock() {
@@ -1176,8 +1479,31 @@ function attentionBlock() {
       action: studioLink(state.api === "summary" ? { jobs: "review" } : {}),
     });
   }
+  const long = state.jobs?.longRunning;
+  if (long?.count) {
+    items.push({
+      id: "long-running",
+      icon: "hourglass",
+      dot: "yellow",
+      title: `${plural(long.count, "job")} running with no update for 30 min`,
+      subtitle: `The quietest since ${when(long.since)}. Studio may have lost it.`,
+      action: studioLink({ job: long.jobId }),
+    });
+  }
   if (!items.length) return null;
   return { id: "attention", type: "rows", tab: "jobs", title: "Needs attention", show: 6, items };
+}
+
+/** Buttons to the jobs stuck in review or running too long, through Studio's links (after 0.2.0). */
+function stuckButtons() {
+  if (state.api !== "summary") return null;
+  const review = state.jobs?.counts?.needs_review ?? 0;
+  const long = state.jobs?.longRunning;
+  const items = [
+    ...(review ? [{ title: `Review ${review.toLocaleString("en-US")}`, icon: "eye-check", action: studioLink({ jobs: "review" }) }] : []),
+    ...(long?.count ? [{ title: "Open the stuck job", icon: "hourglass", action: studioLink({ job: long.jobId }) }] : []),
+  ];
+  return items.length ? { id: "stuck-buttons", type: "buttons", tab: "jobs", items } : null;
 }
 
 function libraryBlocks() {
@@ -1233,6 +1559,25 @@ function libraryBlocks() {
   ];
 }
 
+/** What each Agent access level lets agents do in Studio. */
+const ACCESS_HINTS = {
+  read: "Agents read Studio and change nothing.",
+  organize: "Agents also tag and collect images.",
+  write: "Agents also generate, import and change settings.",
+};
+const GB = 1024 ** 3;
+/** Free space below which the disk row turns yellow, then red. */
+const SHORT_DISK = 10 * GB;
+const LOW_DISK = 2 * GB;
+const bytes = (count) =>
+  count >= 1024 * GB
+    ? `${(count / 1024 / GB).toFixed(1)} TB`
+    : count >= GB
+      ? `${(count / GB).toFixed(count >= 100 * GB ? 0 : 1)} GB`
+      : count >= 1024 ** 2
+        ? `${(count / 1024 ** 2).toFixed(count >= 10 * 1024 ** 2 ? 0 : 1)} MB`
+        : `${Math.max(1, Math.round(count / 1024))} KB`;
+
 function studioBlock() {
   const status = state.status;
   if (!status) return { id: "health", type: "empty", tab: "studio", title: "Reading Studio…", icon: "loader2" };
@@ -1248,11 +1593,31 @@ function studioBlock() {
       icon: "icon.svg",
       dot: status.behind > 0 ? "yellow" : "green",
       title: `Studio ${status.version ?? ""}`.trim(),
-      subtitle: status.behind > 0 ? `${updateText}. Update in Settings > Help & updates.` : updateText,
+      subtitle: status.behind > 0 ? `${updateText}. See Updates below.` : updateText,
       action: studioLink(),
     },
-    { id: "access", icon: "robot", title: "Agent access", trailing: label(status.accessLabel, "Unknown") },
+    {
+      id: "access",
+      icon: "robot",
+      title: "Agent access",
+      ...(ACCESS_HINTS[status.access] ? { subtitle: ACCESS_HINTS[status.access] } : {}),
+      trailing: label(status.accessLabel, "Unknown"),
+    },
   ];
+  const storage = state.storage;
+  if (storage) {
+    const free = storage.libraryFreeBytes;
+    const low = free < LOW_DISK ? "red" : free < SHORT_DISK ? "yellow" : null;
+    const database = `Database ${bytes(storage.databaseBytes)}${storage.schemaVersion ? ` · schema v${storage.schemaVersion}` : ""}`;
+    items.push({
+      id: "disk",
+      icon: "database",
+      ...(low ? { dot: low } : {}),
+      title: `${bytes(free)} free on the Library's disk`,
+      subtitle: low ? `Nearly full. ${database}` : database,
+      trailing: `of ${bytes(storage.libraryTotalBytes)}`,
+    });
+  }
   const usage = status.chatgptUsage;
   if (usage) {
     items.push({
@@ -1373,9 +1738,10 @@ function documentFor() {
       subtitle: offline ? `Nothing answers at ${studio}.` : `Reading ${studio}`,
       icon: offline ? "plug-connected-x" : "loader2",
     });
+    const studioExtras = () => [keeperBlock(), outagesBlock(), logButtons()];
     blocks = [
       summaryBlock(),
-      ...tabIds.flatMap((tab) => [...controlBlocks(tab), notice(tab), tab === "studio" && keeperBlock(), ...(offline ? [buttons(tab)] : [])]),
+      ...tabIds.flatMap((tab) => [...controlBlocks(tab), notice(tab), ...(tab === "studio" ? studioExtras() : []), ...(offline ? [buttons(tab)] : [])]),
     ].filter(Boolean);
   } else if (state.accessOff) {
     const notice = (tab) => ({
@@ -1387,7 +1753,7 @@ function documentFor() {
       icon: "lock",
       action: studioLink(),
     });
-    blocks = [summaryBlock(), ...tabIds.flatMap((tab) => [...controlBlocks(tab), notice(tab)]), keeperBlock(), buttons("studio")].filter(Boolean);
+    blocks = [summaryBlock(), ...tabIds.flatMap((tab) => [...controlBlocks(tab), notice(tab)]), keeperBlock(), outagesBlock(), logButtons(), buttons("studio")].filter(Boolean);
   } else {
     blocks = [
       summaryBlock(),
@@ -1395,13 +1761,18 @@ function documentFor() {
       quotaBlock(),
       activeBlock(),
       attentionBlock(),
+      stuckButtons(),
       buttons("jobs"),
       ...controlBlocks("library"),
       ...libraryBlocks(),
       ...controlBlocks("studio"),
       studioBlock(),
-      keeperBlock(),
+      ...updatesBlocks(),
       workersBlock(),
+      keeperBlock(),
+      outagesBlock(),
+      errorsBlock(),
+      logButtons(),
       buttons("studio"),
     ].filter(Boolean);
   }
@@ -1475,6 +1846,8 @@ createServer((request, response) => {
       } catch {}
       if (event.name === "refresh") refreshAll();
       else if (event.name === "keep") onKeep();
+      else if (event.name === "update-check") checkUpdates();
+      else if (/^log-/.test(event.name ?? "")) onLog(event.name);
       else onControl(event.name);
     });
     return;
@@ -1485,5 +1858,7 @@ createServer((request, response) => {
   run("jobs");
   run("status");
   run("workers");
+  run("updates");
+  run("errors");
   keepWatching(10 * SECOND);
 });

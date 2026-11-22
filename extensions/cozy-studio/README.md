@@ -23,14 +23,21 @@ phone app. Needs Ghostex 11.8 or newer and Cozy Studio on this computer.
     grouped by batch, batches that failed in the last 24 hours, and how many
     jobs Studio could not confirm and needs you to review. Click a row to open
     that batch or job in Studio, or the review row to open the jobs to review.
-    Studio 0.2.0 and older open the workspace instead.
+    Studio 0.2.0 and older open the workspace instead. Jobs that run with no
+    update for 30 minutes show as stuck, and buttons open the review list or
+    the stuck job in Studio.
   - **Library**: each workspace with images that have no tags or collection.
     Click one to open Studio on its unorganized images. Its menu has
     **Organize with an agent**, which opens a new agent in your Cozy Studio
     project with a prompt ready to send (it is not sent for you). The agent
     uses the `cozy-studio-mcp` skill and asks before it changes anything.
-  - **Studio**: version and pending update, Agent access level and ChatGPT
-    sign-in. Under **Workers**: how many of Studio's workers are busy, how
+  - **Studio**: version, Agent access level (Read only, Organize or Full
+    control) with what it lets agents do, ChatGPT sign-in, and the free space
+    on the Library's disk with the database's size and schema version (yellow
+    below 10 GB free, red below 2 GB). **Updates** lists the new commits and has
+    **Check for updates** and **Update and restart** (see
+    [Updating Studio](#updating-studio)). **Recent errors** shows the newest
+    errors in Studio's log with their time. Under **Workers**: how many of Studio's workers are busy, how
     many jobs wait in the queue, and each provider with work against its own
     limit ("ChatGPT 3/8 · 2 waiting"). It warns when provider dispatch is on
     hold (Studio started with `STUDIO_HOLD_PROVIDER_DISPATCH=1` and leaves the
@@ -41,13 +48,18 @@ phone app. Needs Ghostex 11.8 or newer and Cozy Studio on this computer.
   Cozy Studio row start Studio while it is down, and restart or stop it while
   it runs. See [Starting and stopping Studio](#starting-and-stopping-studio).
 - **Keep Studio running** (Windows): a switch on the Studio tab that starts
-  Studio again when it goes down. See
+  Studio again when it goes down, with the list of times Studio was down. See
   [Keeping Studio running](#keeping-studio-running).
+- **Studio's log** and **Logs folder**: open the file Studio writes its output
+  to, and the folder with Studio's own logs.
 
-Apart from Stop, Restart and Keep Studio running, which end or rerun the jobs
-Studio has in flight, the
-extension never starts, retries or cancels jobs, changes settings or touches
-Library files.
+Apart from Stop, Restart, Update and Keep Studio running, which end or rerun
+the jobs Studio has in flight, the extension never starts, retries or cancels
+jobs, changes settings or touches Library files. It reads Studio's logs.
+
+Ghostex's extension API has no notifications or toasts (an extension can only
+draw its panel and handle its taps), so the panel shows finished batches and
+failed jobs but does not pop up a notice.
 
 ## Starting and stopping Studio
 
@@ -100,12 +112,34 @@ on, and stays as you left it when Ghostex restarts. While it is on:
   switch. Stopping Studio any other way, such as Ctrl+C in its terminal, counts
   as going down, so the panel starts it again.
 - Each time it finds Studio down, the panel keeps the time in `keeper.json` in
-  the extension's data folder, and the Studio tab shows the last one ("Studio
-  was down at 23:41 / It was started again at 23:42") with how many times in
-  the last 24 hours.
+  the extension's data folder and copies the end of Studio's output and of its
+  error log to `outages\` there, before the new start writes more. The Studio
+  tab lists the last 20 ("Down at 23:41 / Started again at 23:42") with how
+  many times in the last 24 hours; tap one to open the logs kept then.
 
 Studio runs the jobs it had in flight again when it starts, which can spend
 provider usage again.
+
+## Updating Studio
+
+The **Updates** block reads Studio's update status (`GET /api/updates`): the
+new commits on `main`, or the new version on the releases channel. **Check for
+updates** asks Studio to check again (`POST /api/updates/check`, as Studio's
+Settings do). **Update and restart** appears when Studio says it can update
+(`POST /api/updates/apply`): Studio fast-forwards its checkout, installs
+dependencies and restarts itself through `bun run dev`. Studio refuses while
+jobs are queued or running, or while its checkout has local changes, and the
+block shows its reason instead of the button. With jobs in flight the panel
+also asks first.
+
+## Studio's logs
+
+**Studio's log** opens the file Studio writes its output to: the one its launch
+command names (`logs\dev-restart.log` for a Studio this panel started, or the
+file in a command such as `cmd /c "bun run scripts/dev.ts > x.log"`). Without
+one it opens Studio's own logs folder (`.studio\logs` in the Library), which
+**Logs folder** always opens. Files open with their default app and folders in
+Explorer.
 
 ## Setup
 
@@ -145,8 +179,10 @@ readiness (`GET /api/readiness`) every 5 minutes and `studio_status` every 30.
 
 With any Studio, the worker pool (`GET /api/health`, about 1.5 KB) at start,
 every minute while jobs run or wait, every 10 minutes when Studio is idle, and
-3 seconds after a job changes state. It is plain HTTP, which does not check
-Agent access, so the extension skips it while Agent access is off.
+3 seconds after a job changes state. Also Studio's update status
+(`GET /api/updates`) and its newest errors (`GET /api/logs?level=error&limit=10`)
+every 10 minutes, about 1 KB each. These are plain HTTP, which does not check
+Agent access, so the extension skips them while Agent access is off.
 
 Either way, one call runs at a time, each with a 30-second timeout. A call that
 times out is tried again after 2 minutes; the panel keeps what it last read.
@@ -167,11 +203,11 @@ None.
 The extension runs a small Node.js server while it is on. The server is not
 sandboxed, and Ghostex shows this when you install the extension. It uses only
 Node.js built-ins and has no dependencies. Besides the network, it reads
-Studio's `server.json` and keeps Studio's folder and the Keep Studio running
-state in its own data folder. To start, restart and stop Studio it runs
+Studio's `server.json` and Studio's logs, and keeps Studio's folder, the Keep
+Studio running state and the logs of each outage in its own data folder. To start, restart and stop Studio it runs
 Windows' own tools (PowerShell for the process list and the start, `taskkill`
 for the stop), only when you tap those buttons or, with Keep Studio running on,
-when Studio is down. No Ghostex permission covers this: Ghostex checks permissions on its
+when Studio is down. To open a log it runs Explorer. No Ghostex permission covers this: Ghostex checks permissions on its
 own API and panel actions, and these buttons send the tap back to the server.
 
 ## Development

@@ -31,4 +31,14 @@
   Start's checks, longer waits between starts and a stop after 3 failed starts
   in 10 minutes. Stop in the panel pauses it until the next Start. The panel
   keeps the time of each outage and shows the last one.
+- Outages and logs: the Studio tab lists the last 20 times Studio was down,
+  each with a copy of the end of Studio's output and error log from then, and
+  opens Studio's log and logs folder.
+- Stuck jobs: the Jobs tab counts jobs running with no update for 30 minutes
+  next to the jobs to review, with buttons that open them in Studio.
+- Updates: the new commits, Check for updates, and Update and restart through
+  Studio's own update, which asks first when jobs are in flight.
+- Recent errors from Studio's log, the free space on the Library's disk with
+  the database's size and schema version, and what each Agent access level
+  lets agents do.
 - Finds Studio on another port through the discovery file Studio writes.
