@@ -116,6 +116,10 @@ on, and stays as you left it when Ghostex restarts. While it is on:
   error log to `outages\` there, before the new start writes more. The Studio
   tab lists the last 20 ("Down at 23:41 / Started again at 23:42") with how
   many times in the last 24 hours; tap one to open the logs kept then.
+- Only one server keeps Studio running. The server exits within 5 seconds when
+  the Ghostex that started it goes away, and the server that keeps Studio
+  running holds `keeper.lock` in the extension's data folder. Another server
+  waits and takes the lock over when that server or its Ghostex is gone.
 
 Studio runs the jobs it had in flight again when it starts, which can spend
 provider usage again.

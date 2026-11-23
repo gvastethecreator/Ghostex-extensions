@@ -31,6 +31,11 @@
   Start's checks, longer waits between starts and a stop after 3 failed starts
   in 10 minutes. Stop in the panel pauses it until the next Start. The panel
   keeps the time of each outage and shows the last one.
+- One server at a time: the extension's server exits within 5 seconds when the
+  Ghostex that started it goes away, so a Ghostex restart or update leaves no
+  server behind. Only one server keeps Studio running, through `keeper.lock` in
+  the extension's data folder, and it reads `keeper.json` again before each
+  start, so a Stop in another server's panel pauses it.
 - Outages and logs: the Studio tab lists the last 20 times Studio was down,
   each with a copy of the end of Studio's output and error log from then, and
   opens Studio's log and logs folder.

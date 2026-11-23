@@ -912,6 +912,42 @@ let keeperFailures = [];
 
 const keeping = () => CAN_CONTROL && !!checkout && keeper.on && !keeper.paused && !keeper.gaveUp;
 
+// One keeper at a time. A server left running by an older Ghostex must not start Studio next to
+// this one, so the keeper first takes keeper.lock in the extension's folder: { pid, ghostex }. It
+// takes the lock over when that server, or the Ghostex that started it, is gone, and gives it
+// back when it exits.
+const LOCK = dataDir ? join(dataDir, "keeper.lock") : null;
+let lockOwner = null;
+
+function holdLock() {
+  if (!LOCK) return true;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      mkdirSync(dataDir, { recursive: true });
+      writeFileSync(LOCK, JSON.stringify({ pid: process.pid, ghostex: ghostexPids.at(-1) ?? null }), { flag: "wx" });
+      return true;
+    } catch (error) {
+      if (error.code !== "EEXIST") {
+        console.error(`Could not take keeper.lock, keeping Studio running without it: ${error.message}`);
+        return true;
+      }
+    }
+    const lock = readData("keeper.lock");
+    if (lock?.pid === process.pid) return true;
+    if (Number.isInteger(lock?.pid) && alive(lock.pid) && (!Number.isInteger(lock.ghostex) || alive(lock.ghostex))) {
+      if (lockOwner !== lock.pid) console.error(`Keep Studio running waits: server ${lock.pid} keeps Studio running.`);
+      lockOwner = lock.pid;
+      return false;
+    }
+    rmSync(LOCK, { force: true });
+  }
+  return false;
+}
+
+process.on("exit", () => {
+  if (LOCK && readData("keeper.lock")?.pid === process.pid) rmSync(LOCK, { force: true });
+});
+
 function setKeeper(change) {
   Object.assign(keeper, change);
   writeData("keeper.json", { on: keeper.on, paused: keeper.paused, gaveUp: keeper.gaveUp, downs: keeper.downs.slice(-DOWNS_KEPT) });
@@ -946,7 +982,8 @@ async function keepCheck() {
   checking = true;
   let next = KEEP_EVERY;
   try {
-    next = await keepRound();
+    await ghostexFound;
+    if (holdLock()) next = await keepRound();
   } catch (error) {
     console.error(`Keep Studio running: ${error.message}`);
   } finally {
@@ -978,8 +1015,11 @@ async function keepRound() {
   const last = keeperStarts.at(-1);
   const wait = last ? last + KEEP_BACKOFF[Math.min(keeperStarts.length, KEEP_BACKOFF.length) - 1] - now : 0;
   if (wait > 0) return wait;
-  // A tap may have started a control during the checks above.
-  if (control.phase) return KEEP_EVERY;
+  // A tap may have started a control during the checks above, and a Stop in another server's panel
+  // pauses this keeper through keeper.json.
+  const stored = readData("keeper.json");
+  if (stored) Object.assign(keeper, { on: stored.on === true, paused: stored.paused === true, gaveUp: stored.gaveUp === true });
+  if (control.phase || !keeping()) return KEEP_EVERY;
   control.phase = "starting";
   keeperStarts.push(now);
   render();
@@ -1836,6 +1876,61 @@ function render() {
     });
 }
 
+// ---------------------------------------------------------------------------------------------
+// Ghostex
+//
+// The server exits when the Ghostex that started it goes away, so a Ghostex restart or update
+// leaves no server behind. Ghostex runs the command through a shell (on Windows gxserver.exe ->
+// pwsh.exe -> node), and that shell can outlive Ghostex, so the server watches its parent and each
+// ancestor up to the first one that is not a shell. Until that walk is done it watches its parent.
+
+const SHELL = /^(pwsh|powershell|cmd|sh|bash|zsh|dash|fish)(\.exe)?$/i;
+const GHOSTEX_EVERY = 5 * SECOND;
+/** The parent first, Ghostex last. */
+let ghostexPids = [process.ppid];
+/** Settles when the walk up to Ghostex is done, so keeper.lock names Ghostex and not the shell. */
+let ghostexFound = null;
+
+const ANCESTORS = `
+$id = [int]$env:CZ_PID
+$chain = @()
+for ($i = 0; $i -lt 8; $i++) {
+  $p = Get-CimInstance Win32_Process -Filter "ProcessId=$id"
+  if (-not $p) { break }
+  $chain += @{ pid = [int]$p.ProcessId; name = [string]$p.Name }
+  $id = [int]$p.ParentProcessId
+}
+ConvertTo-Json @($chain) -Compress
+`;
+
+/** The process and its ancestors, nearest first: [{ pid, name }]. */
+async function ancestors(pid) {
+  if (process.platform === "win32") return JSON.parse((await powershell(ANCESTORS, { CZ_PID: String(pid) })).trim() || "[]");
+  const chain = [];
+  for (let id = pid; id > 1 && chain.length < 8; ) {
+    const [parent, ...name] = (await execText("ps", ["-o", "ppid=,comm=", "-p", String(id)])).trim().split(/\s+/);
+    chain.push({ pid: id, name: name.join(" ").split("/").at(-1).replace(/^-/, "") });
+    id = Number(parent);
+  }
+  return chain;
+}
+
+async function watchGhostex() {
+  setInterval(() => {
+    const gone = ghostexPids.find((pid) => !alive(pid)) ?? (process.platform !== "win32" && process.ppid !== ghostexPids[0] ? ghostexPids[0] : null);
+    if (gone == null) return;
+    console.error(`Ghostex (process ${gone}) is gone; this server exits.`);
+    process.exit(0);
+  }, GHOSTEX_EVERY).unref();
+  try {
+    const chain = await ancestors(process.ppid);
+    const ghostex = chain.findIndex((item) => !SHELL.test(item.name));
+    if (ghostex >= 0) ghostexPids = chain.slice(0, ghostex + 1).map((item) => item.pid);
+  } catch (error) {
+    console.error(`Could not find Ghostex's process, watching only the parent: ${error.message}`);
+  }
+}
+
 createServer((request, response) => {
   if (request.url === "/health") {
     response.writeHead(200).end();
@@ -1865,6 +1960,7 @@ createServer((request, response) => {
   }
   response.writeHead(404).end();
 }).listen(port, "127.0.0.1", () => {
+  ghostexFound = watchGhostex();
   render();
   run("jobs");
   run("status");
