@@ -73,6 +73,9 @@ On Windows, the panel controls a Studio that runs from its Git checkout with
   `logs\dev-restart.log` in Studio's folder. Start refuses while Studio
   answers, while anything listens on Studio's ports (17222 and 17223) or while
   a Studio process still runs, so there are never two Studios on one Library.
+  Start needs [Bun](https://bun.sh): it uses `bun.exe` from `BUN_INSTALL`,
+  then from Bun's default install folder (`.bun\bin` in your user folder),
+  then from `PATH`.
 - **Restart** asks Studio to restart itself when its launcher allows it (Studio
   started with `bun run dev` and no jobs in flight). Otherwise it stops and
   starts Studio.
