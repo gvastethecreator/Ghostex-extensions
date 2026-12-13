@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="ghostex-page" content="v2">
+<title>Cozy Studio en Ghostex: tres conceptos de extensión</title>
+<style>
+  /* Mockups: Ghostex palette (dark set on .app, light set under [data-gx-theme=light]). */
+  .app { --a-win:#0d0d0d; --a-card:#161616; --a-raised:#1f1f1f; --a-line:rgba(255,255,255,.08); --a-fg:#e5e5e5; --a-muted:#9ca2ab; --a-sel:rgba(255,255,255,.07); --a-red:#e5484d;
+    width:320px; background:var(--a-win); color:var(--a-fg); font:13px/1.35 Helvetica, Arial, sans-serif;
+    border:1px solid var(--a-line); border-radius:10px; box-shadow:0 8px 28px rgba(0,0,0,.28); overflow:hidden; }
+  [data-gx-theme=light] .app { --a-win:#f5f5f5; --a-card:#fff; --a-raised:#ececec; --a-line:rgba(0,0,0,.14); --a-fg:#262626; --a-muted:#626262; --a-sel:rgba(0,0,0,.06); }
+  .app * { box-sizing:border-box; }
+  .ico { width:14px; height:14px; flex:none; stroke:currentColor; fill:none; stroke-width:1.6; stroke-linecap:round; stroke-linejoin:round; }
+  .muted { color:var(--a-muted); }
+  .bar { display:flex; align-items:center; gap:8px; padding:8px 10px; border-bottom:1px solid var(--a-line); background:var(--a-card); }
+  .bar b { font-weight:600; }
+  .sp { flex:1; }
+  .dot { width:7px; height:7px; border-radius:50%; flex:none; background:var(--a-muted); }
+  .dot.run { background:var(--a-fg); }
+  .dot.bad { background:var(--a-red); }
+  .row { display:flex; align-items:center; gap:8px; padding:6px 10px; min-width:0; }
+  .row .t { flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .row .tr { color:var(--a-muted); font-size:12px; white-space:nowrap; }
+  .row.sel { background:var(--a-sel); border-radius:6px; margin:0 6px; padding:6px 4px; }
+  .head { padding:10px 10px 4px; font-size:11px; letter-spacing:.04em; text-transform:uppercase; color:var(--a-muted); }
+  .tabs { display:flex; gap:4px; padding:8px 10px 2px; }
+  .tabs span { padding:3px 8px; border-radius:6px; font-size:12px; color:var(--a-muted); white-space:nowrap; }
+  .tabs span.on { background:var(--a-raised); color:var(--a-fg); }
+  .prog { margin:4px 10px 6px; }
+  .prog i { display:block; height:4px; border-radius:2px; background:var(--a-raised); overflow:hidden; }
+  .prog i::after { content:""; display:block; height:100%; width:var(--v); background:var(--a-fg); }
+  .prog small { display:flex; justify-content:space-between; color:var(--a-muted); font-size:11px; margin-top:4px; }
+  .btns { display:flex; gap:6px; padding:8px 10px 10px; flex-wrap:wrap; }
+  .btn { padding:5px 10px; border-radius:6px; background:var(--a-raised); font-size:12px; white-space:nowrap; display:inline-flex; gap:6px; align-items:center; }
+  .btn.pri { background:var(--a-fg); color:var(--a-win); }
+  .top { display:flex; gap:2px; padding:8px; border-bottom:1px solid var(--a-line); }
+  .top span { width:26px; height:24px; border-radius:6px; display:grid; place-items:center; color:var(--a-muted); }
+  .top span.on { background:var(--a-raised); color:var(--a-fg); }
+  /* A: a Ghostex view tab holding Studio */
+  .tabstrip { display:flex; gap:2px; padding:6px 8px 0; background:var(--a-card); border-bottom:1px solid var(--a-line); }
+  .tabstrip span { padding:5px 10px; border-radius:6px 6px 0 0; font-size:12px; color:var(--a-muted); display:inline-flex; gap:6px; align-items:center; white-space:nowrap; }
+  .tabstrip span.on { background:var(--a-win); color:var(--a-fg); }
+  .studio { padding:10px; display:grid; gap:8px; }
+  .studio .compose { border:1px solid var(--a-line); border-radius:8px; padding:8px; background:var(--a-card); color:var(--a-muted); font-size:12px; }
+  .studio .compose div { display:flex; gap:6px; margin-top:8px; }
+  .chip { padding:2px 7px; border-radius:10px; background:var(--a-raised); font-size:11px; white-space:nowrap; color:var(--a-fg); }
+  .grid { display:grid; grid-template-columns:repeat(4, 1fr); gap:4px; }
+  .grid3 { display:grid; grid-template-columns:repeat(3, 1fr); gap:5px; padding:0 10px 8px; }
+  .grid img, .grid3 img { width:100%; aspect-ratio:1; object-fit:cover; border-radius:5px; display:block; }
+  .grid3 img.pick { outline:2px solid var(--a-fg); outline-offset:1px; }
+  .search { margin:8px 10px; padding:6px 8px; border:1px solid var(--a-line); border-radius:6px; background:var(--a-card); color:var(--a-muted); font-size:12px; display:flex; gap:6px; align-items:center; }
+  .sel-line { padding:0 10px 2px; font-size:12px; color:var(--a-muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  /* Card text */
+  .how { margin:.25rem 0 .6rem; }
+  .facts { margin:.6rem 0 0; padding-left:1.1rem; }
+  .facts li { margin:.2rem 0; }
+  .facts code { overflow-wrap:anywhere; }
+</style>
+</head>
+<body>
+<gx-questions submit="Enviar al agente">
+  <header>
+    <span class="gx-eyebrow">Cozy Studio · extensión de Ghostex</span>
+    <h1>Cozy Studio en Ghostex: tres conceptos de extensión</h1>
+    <p class="gx-lede">Tres formas de traer Studio (127.0.0.1:17223) a Ghostex. Todas leen y no gastan uso del proveedor; difieren en dónde viven y qué ves.</p>
+    <div class="gx-chips">
+      <span class="gx-chip"><b>Ghostex</b> 11.12.0</span>
+      <span class="gx-chip"><b>Studio</b> 0.2.0</span>
+      <span class="gx-chip"><b>144</b> trabajos por revisar hoy</span>
+      <span class="gx-chip"><b>0</b> cambios en Studio para A</span>
+    </div>
+  </header>
+
+  <gx-wide><div class="gx-options" style="--gx-option-min:360px">
+
+    <section data-question="Q7" data-choice="A">
+      <h3>A. Studio en una vista</h3>
+      <p class="how">Una extensión <code>server.url</code> que abre la app completa de Studio en una pestaña de Ghostex. Sin código propio.</p>
+      <div class="gx-frame">
+        <div class="app">
+          <div class="tabstrip">
+            <span><svg class="ico" viewBox="0 0 24 24"><path d="M4 17l6-6-6-6M12 19h8"/></svg>claude</span>
+            <span class="on"><svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="9" cy="9" r="2"/><path d="M21 15l-5-5L5 21"/></svg>Cozy Studio</span>
+          </div>
+          <div class="studio">
+            <div class="bar" style="border:0;padding:0;background:none"><b>Cozy Studio</b><span class="sp"></span><span class="chip">Black Flag pixel</span></div>
+            <div class="compose">Describe la imagen…<div><span class="chip">ChatGPT</span><span class="chip">1:1</span><span class="chip">×4</span></div></div>
+            <div class="grid">
+              <img src="D:/Cozy Studio Library/.studio/thumbnails/e0e552340891.512.webp" alt="">
+              <img src="D:/Cozy Studio Library/.studio/thumbnails/bc4fef230cf9.512.webp" alt="">
+              <img src="D:/Cozy Studio Library/.studio/thumbnails/f705c76795ae.512.webp" alt="">
+              <img src="D:/Cozy Studio Library/.studio/thumbnails/4ebfeb745262.512.webp" alt="">
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="gx-stats">
+        <div class="gx-stat"><small>Esfuerzo</small><b>1–2 h</b></div>
+        <div class="gx-stat"><small>Permisos</small><b>network</b></div>
+        <div class="gx-stat"><small>Teléfono</small><b>No</b></div>
+      </div>
+      <ul class="facts">
+        <li><b>Tu día:</b> Studio queda junto a tus agentes, sin cambiar al navegador. No añade nada que Studio no haga ya.</li>
+        <li><b>Ubicación y servidor:</b> placement <code>view</code>; <code>server.url</code> = <code>http://127.0.0.1:17223/</code> (loopback permitido). Sin <code>src/</code> ni <code>dist/</code>.</li>
+        <li><b>APIs y eventos:</b> ninguna directa; carga la UI de Studio, que usa su propia API.</li>
+        <li><b>Falta en Studio:</b> nada para funcionar. Conviene que Studio prometa no bloquear iframes y, a futuro, un modo compacto (<code>?embed=1</code>).</li>
+        <li><b>Riesgos:</b> el puerto queda fijo (una URL no admite preferencias); en el teléfono no abre. Revisión: el catálogo revisa el sitio de destino, y un sitio en loopback no lo pueden ver; puede parecer demasiado delgado.</li>
+      </ul>
+    </section>
+
+    <section data-question="Q7" data-choice="B" data-recommended>
+      <span class="gx-ribbon">Recomendado</span>
+      <h3>B. Monitor en la barra lateral</h3>
+      <p class="how">Una extensión <code>sidebar</code> con servidor Node que sigue los trabajos y la salud de Studio y los dibuja con filas nativas de Ghostex.</p>
+      <div class="gx-frame">
+        <div class="app">
+          <div class="top">
+            <span><svg class="ico" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></span>
+            <span><svg class="ico" viewBox="0 0 24 24"><rect x="5" y="8" width="14" height="11" rx="3"/><path d="M12 4v4M9 13h.01M15 13h.01"/></svg></span>
+            <span class="on"><svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="9" cy="9" r="2"/><path d="M21 15l-5-5L5 21"/></svg></span>
+          </div>
+          <div class="tabs"><span class="on">Trabajos</span><span>Biblioteca</span><span>Estado</span></div>
+          <div class="prog" style="--v:100%"><i></i><small><span>ChatGPT disponible</span><span>100%</span></small></div>
+          <div class="head">En curso</div>
+          <div class="row"><span class="dot run"></span><span class="t">Fast and Faster · salar-sierras</span><span class="tr">2/4</span></div>
+          <div class="row"><span class="dot run"></span><span class="t">Black Flag pixel · capataz-busto</span><span class="tr">en cola</span></div>
+          <div class="head">Necesita atención</div>
+          <div class="row sel"><span class="dot bad"></span><span class="t">3 fallidos · Black Flag cartas</span><span class="tr">hace 12 min</span></div>
+          <div class="row"><span class="dot"></span><span class="t">144 por revisar</span><span class="tr">17 lotes</span></div>
+          <div class="row"><span class="dot"></span><span class="t">21 840 imágenes sin organizar</span><span class="tr">11 esp.</span></div>
+          <div class="btns">
+            <span class="btn pri">Abrir Studio</span>
+            <span class="btn">Organizar con un agente</span>
+          </div>
+        </div>
+      </div>
+      <div class="gx-stats">
+        <div class="gx-stat"><small>Esfuerzo</small><b>2 días</b></div>
+        <div class="gx-stat"><small>Permisos</small><b>2</b></div>
+        <div class="gx-stat"><small>Teléfono</small><b>Sí</b></div>
+      </div>
+      <ul class="facts">
+        <li><b>Tu día:</b> ves de un vistazo qué generan tus agentes, qué falló y cuánta cuota queda, también desde el teléfono. Un toque abre Studio en ese espacio o abre un agente con el prompt de organizar ya escrito (sin enviarlo).</li>
+        <li><b>Ubicación y servidor:</b> modo propio en la barra lateral, una sección arriba de Proyectos y una vista en el panel lateral; servidor <code>command</code> Node sin dependencias.</li>
+        <li><b>APIs y eventos:</b> <code>GET /api/events</code> (SSE: <code>job.*</code>, <code>catalog.batch_changed</code>, <code>auth.updated</code>), <code>GET /api/jobs</code> (contadores y lotes abiertos), <code>GET /api/readiness</code> (cuota), <code>POST /api/mcp/call</code> con <code>studio_status</code> (solo lectura, respeta Agent access). Enlaces <code>?workspace=</code>.</li>
+        <li><b>Permisos:</b> <code>network</code> (habla con Studio en loopback) y <code>agents.start</code> (el botón de organizar). El proceso Node no tiene sandbox y Ghostex lo muestra al instalar.</li>
+        <li><b>Falta en Studio:</b> un resumen de solo lectura estable (hoy hay que juntar <code>/api/jobs</code> y <code>/api/readiness</code>, rutas internas); un enlace profundo a un lote (<code>?batch=</code>); <code>/api/jobs</code> no filtra por en curso.</li>
+        <li><b>Riesgos:</b> depende de rutas internas que pueden cambiar; si Studio está apagado muestra «Studio sin conexión». Revisión: explicar cada permiso, <code>dist/</code> igual byte a byte a <code>src/</code>, probar el modo, la sección y el panel lateral.</li>
+      </ul>
+    </section>
+
+    <section data-question="Q7" data-choice="C">
+      <h3>C. Galería rápida</h3>
+      <p class="how">Una ventana emergente con servidor Node que muestra las últimas imágenes de un espacio, con búsqueda, y copia su ruta para dársela a un agente.</p>
+      <div class="gx-frame">
+        <div class="app">
+          <div class="bar"><svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="9" cy="9" r="2"/><path d="M21 15l-5-5L5 21"/></svg><b>Cozy Studio</b><span class="sp"></span><span class="chip">Black Flag pixel ▾</span></div>
+          <div class="search"><svg class="ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4-4"/></svg>Texto o #etiqueta</div>
+          <div class="grid3">
+            <img class="pick" src="D:/Cozy Studio Library/.studio/thumbnails/e0e552340891.512.webp" alt="">
+            <img src="D:/Cozy Studio Library/.studio/thumbnails/3c3624d784ec.512.webp" alt="">
+            <img src="D:/Cozy Studio Library/.studio/thumbnails/b01467b1d82f.512.webp" alt="">
+            <img src="D:/Cozy Studio Library/.studio/thumbnails/a069580ec793.512.webp" alt="">
+            <img src="D:/Cozy Studio Library/.studio/thumbnails/e03e2c599ab0.512.webp" alt="">
+            <img src="D:/Cozy Studio Library/.studio/thumbnails/4ebfeb745262.512.webp" alt="">
+          </div>
+          <div class="sel-line">1 seleccionada · 1:1 · #pixel #personaje</div>
+          <div class="btns">
+            <span class="btn pri">Copiar ruta</span>
+            <span class="btn">Abrir en Studio</span>
+          </div>
+        </div>
+      </div>
+      <div class="gx-stats">
+        <div class="gx-stat"><small>Esfuerzo</small><b>1,5 días</b></div>
+        <div class="gx-stat"><small>Permisos</small><b>2</b></div>
+        <div class="gx-stat"><small>Teléfono</small><b>No</b></div>
+      </div>
+      <ul class="facts">
+        <li><b>Tu día:</b> mientras hablas con un agente, abres la galería, eliges una imagen y pegas su ruta en el chat como referencia, sin buscar carpetas.</li>
+        <li><b>Ubicación y servidor:</b> placements <code>popup</code> (380×560) y <code>chat-bar</code>; servidor <code>command</code> Node sin dependencias que sirve la página y hace de proxy de miniaturas.</li>
+        <li><b>APIs y eventos:</b> <code>GET /api/workspaces</code>, <code>GET /api/catalog?workspace_id=&amp;q=</code>, miniaturas en <code>/library/…</code>, <code>catalog.created</code> por SSE para refrescar.</li>
+        <li><b>Permisos:</b> <code>network</code> (Studio en loopback) y <code>clipboard</code> (copiar la ruta).</li>
+        <li><b>Falta en Studio:</b> un contrato estable para la URL de miniaturas y para buscar en el catálogo; un enlace profundo a una imagen.</li>
+        <li><b>Riesgos:</b> muestra rutas de disco y prompts en una ventana; solo en el escritorio. Revisión: comportamiento responsive en cada placement y la página sin scripts remotos.</li>
+      </ul>
+    </section>
+
+  </div></gx-wide>
+
+  <gx-question tag="Q7" name="Which Cozy Studio extension concept should I build?" title="¿Qué concepto de extensión de Cozy Studio construyo?">
+    <p>Recomiendo B: es lo único que Studio no te da hoy (estado a la vista y en el teléfono) y encaja con tus agentes que generan por MCP. A cabe como extra barato más adelante; C es la mejor segunda opción.</p>
+    <gx-choice value="A">A. Studio en una vista</gx-choice>
+    <gx-choice value="B" recommended>B. Monitor en la barra lateral</gx-choice>
+    <gx-choice value="C">C. Galería rápida</gx-choice>
+  </gx-question>
+</gx-questions>
+</body>
+</html>

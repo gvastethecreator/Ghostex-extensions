@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="ghostex-page" content="v2">
+<title>Cozy Studio en Ghostex: qué mejorar del panel</title>
+<style>
+  /* Mockups: the Ghostex sidebar palette (dark set on .app, light set under [data-gx-theme=light]). */
+  .app { --a-win:#0d0d0d; --a-card:#161616; --a-raised:#1f1f1f; --a-line:rgba(255,255,255,.08); --a-fg:#e5e5e5; --a-muted:#9ca2ab;
+    --a-green:#46a758; --a-yellow:#e2a336; --a-red:#e5484d; --a-gray:#6b7079;
+    width:300px; flex:none; background:var(--a-win); color:var(--a-fg); font:13px/1.35 Helvetica, Arial, sans-serif;
+    border:1px solid var(--a-line); border-radius:10px; box-shadow:0 8px 28px rgba(0,0,0,.28); overflow:hidden; padding-bottom:4px; }
+  [data-gx-theme=light] .app { --a-win:#f5f5f5; --a-card:#fff; --a-raised:#ececec; --a-line:rgba(0,0,0,.14); --a-fg:#262626; --a-muted:#626262; }
+  .app * { box-sizing:border-box; }
+  .head { padding:9px 10px 3px; font-size:11px; letter-spacing:.04em; text-transform:uppercase; color:var(--a-muted); }
+  .row { display:flex; align-items:flex-start; gap:8px; padding:5px 10px; min-width:0; }
+  .dot { width:7px; height:7px; border-radius:50%; flex:none; margin-top:5px; background:var(--a-gray); }
+  .dot.g { background:var(--a-green); } .dot.y { background:var(--a-yellow); } .dot.r { background:var(--a-red); }
+  .tx { flex:1; min-width:0; }
+  .tx .t { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .tx .s { color:var(--a-muted); font-size:12px; overflow-wrap:anywhere; }
+  .tr { color:var(--a-muted); font-size:12px; white-space:nowrap; flex:none; }
+  .lnk { color:var(--a-fg); text-decoration:underline; text-decoration-color:var(--a-line); }
+  /* Two states of one mockup, side by side when they fit. */
+  .pair { display:flex; gap:14px; flex-wrap:wrap; }
+  .state { display:grid; gap:6px; flex:none; }
+  .state small { color:var(--gx-muted); font-size:12px; }
+  .how { margin:.2rem 0 .5rem; color:var(--gx-text); }
+  .src { margin:.5rem 0 0; font-size:13px; color:var(--gx-muted); }
+  .src code { overflow-wrap:anywhere; }
+</style>
+</head>
+<body>
+<gx-questions submit="Enviar al agente">
+  <header>
+    <span class="gx-eyebrow">Cozy Studio · extensión de Ghostex</span>
+    <h1>Cozy Studio en Ghostex: qué mejorar del panel</h1>
+    <p class="gx-lede">Nueve mejoras: seis enseñan el estado real del servidor de Studio y tres van sobre jobs, errores y actualizaciones. Las maquetas son la pestaña Studio del panel con valores de esta noche.</p>
+    <div class="gx-chips">
+      <span class="gx-chip"><b>6</b> recomendadas</span>
+      <span class="gx-chip"><b>5</b> sin cambios en Studio</span>
+      <span class="gx-chip"><b>4</b> necesitan Studio</span>
+      <span class="gx-chip">Studio responde en <b>17 ms</b></span>
+    </div>
+  </header>
+
+  <div class="gx-callout">Las que piden algo a Studio caben en <b>un solo endpoint nuevo</b>, <code>GET /api/server/status</code> (ideas 2, 4 y 6), más un campo <code>commit</code> en <code>server.json</code> (idea 3). Ese trabajo lo programa el coordinador aparte; la extensión puede salir antes con las que no necesitan nada.</div>
+
+  <div data-question="Q47">
+    <div data-pick-group>
+      <h2>Estado real del servidor</h2>
+
+      <article data-pick="latencia" data-recommended>
+        <h3>1. Tiempo de respuesta, en vivo</h3>
+        <p class="how">Cada minuto la extensión pide <code>/api/health</code> con 5 s de límite y mide cuánto tarda; también mide las llamadas que ya hace. Si no responde, mira si el PID de <code>server.json</code> sigue vivo, así distingue <b>colgado</b> de <b>apagado</b>. La fila de la barra lateral también cambia, sin abrir el panel. El cuelgue de hoy habría salido en rojo al minuto.</p>
+        <div class="gx-frame"><div class="pair">
+          <div class="state"><div class="app">
+            <div class="head">Server</div>
+            <div class="row"><i class="dot g"></i><div class="tx"><div class="t">Responding</div><div class="s">Checked every minute</div></div><span class="tr">17 ms</span></div>
+          </div><small>Normal</small></div>
+          <div class="state"><div class="app">
+            <div class="head">Server</div>
+            <div class="row"><i class="dot r"></i><div class="tx"><div class="t">Not responding</div><div class="s">No answer since 18:12 (6 min). The process is still running, so Studio is busy or stuck.</div></div></div>
+          </div><small>Durante un cuelgue como el de hoy</small></div>
+        </div></div>
+        <p class="src">Datos: <code>/api/health</code> (1,5 KB) y <code>server.json</code>. Studio: sin cambios.</p>
+      </article>
+
+      <article data-pick="peticion-lenta" data-recommended>
+        <h3>2. La petición más lenta y el bloqueo del servidor</h3>
+        <p class="how">Studio mide cuánto tarda cada petición y cuánto se retrasa su bucle de eventos. El panel enseña la más lenta de los últimos 10 minutos. Mientras está colgado no puede contestar; en cuanto se recupera, <b>nombra al culpable</b>: hoy habría dicho <code>GET /api/catalog/tags</code>. La idea 1 avisa en el momento; esta dice qué fue.</p>
+        <div class="gx-frame"><div class="app">
+          <div class="head">Server</div>
+          <div class="row"><i class="dot y"></i><div class="tx"><div class="t">Slowest request (10 min)</div><div class="s">GET /api/catalog/tags blocked the server</div></div><span class="tr">3 min</span></div>
+          <div class="row"><i class="dot"></i><div class="tx"><div class="t">Event loop delay</div><div class="s">Highest in the last 10 min</div></div><span class="tr">2 ms</span></div>
+        </div></div>
+        <p class="src">Datos: no existen. Studio: endpoint nuevo (tiempos por petición en un middleware y retraso del bucle con un temporizador). Valores de ejemplo.</p>
+      </article>
+
+      <article data-pick="proceso-commit" data-recommended>
+        <h3>3. Proceso, tiempo encendido y código cargado</h3>
+        <p class="how">PID, cuándo arrancó, versión y el commit que tiene cargado. Si el checkout va por delante, lo dice: <b>ahora mismo Studio corre <code>6dff85f2</code> y main está 4 commits por delante</b>, así que el Mark as failed de B12 no está cargado. Se lee de un archivo, así que funciona aunque la API esté colgada.</p>
+        <div class="gx-frame"><div class="app">
+          <div class="head">Server</div>
+          <div class="row"><i class="dot"></i><div class="tx"><div class="t">Studio 0.2.0 · 6dff85f</div><div class="s">PID 41784 · started 01:33 · up 1 h</div></div></div>
+          <div class="row"><i class="dot y"></i><div class="tx"><div class="t">4 commits behind the checkout</div><div class="s">Restart Studio to load them.</div></div></div>
+        </div></div>
+        <p class="src">Datos: <code>server.json</code> ya trae PID, arranque y versión. Studio: cambio pequeño, escribir <code>commit</code> en <code>server.json</code>. El commit del checkout lo lee la extensión de <code>.git</code>.</p>
+      </article>
+
+      <article data-pick="cpu-memoria">
+        <h3>4. CPU y memoria del proceso</h3>
+        <p class="how">Memoria y CPU del servidor de Studio, con su máximo del día. Sirve para ver una fuga o un proceso que se come la CPU. No la recomiendo ahora: casi nunca cambia lo que haces, y leer otro proceso desde la extensión obligaría a lanzar PowerShell en cada lectura.</p>
+        <div class="gx-frame"><div class="app">
+          <div class="head">Server</div>
+          <div class="row"><i class="dot"></i><div class="tx"><div class="t">Memory</div><div class="s">Peak today 840 MB</div></div><span class="tr">612 MB</span></div>
+          <div class="row"><i class="dot"></i><div class="tx"><div class="t">CPU</div><div class="s">Average over 1 min</div></div><span class="tr">2 %</span></div>
+        </div></div>
+        <p class="src">Datos: no existen. Studio: endpoint nuevo (memoria y CPU que el propio proceso conoce). Valores de ejemplo.</p>
+      </article>
+
+      <article data-pick="trabajadores-cola" data-recommended>
+        <h3>5. Trabajadores y cola por proveedor</h3>
+        <p class="how">Cuántos trabajadores están ocupados de cuántos, la cola y el reparto por proveedor (ChatGPT 3 de 8). Avisa si el despacho está en pausa y si el app-server de Codex está corriendo, porque eso gasta uso de Codex.</p>
+        <div class="gx-frame"><div class="app">
+          <div class="head">Workers</div>
+          <div class="row"><i class="dot g"></i><div class="tx"><div class="t">3 of 12 busy · 5 queued</div><div class="s">ChatGPT 3/8</div></div></div>
+          <div class="row"><i class="dot y"></i><div class="tx"><div class="t">Codex app-server running</div><div class="s">Jobs on it spend Codex usage.</div></div></div>
+        </div></div>
+        <p class="src">Datos: <code>/api/health</code> (<code>worker</code>, <code>providerDispatch</code>, <code>appServer</code>). Studio: sin cambios.</p>
+      </article>
+
+      <article data-pick="base-datos">
+        <h3>6. Base de datos: tamaño y esquema</h3>
+        <p class="how">Tamaño de la base de datos y de su WAL, y la versión de esquema. Sirve para ver si el WAL crece sin parar tras un cuelgue. No la recomiendo ahora porque cambia poco. No usaría <code>/api/maintenance/storage/audit</code>: recorre toda la Library y calcula hashes.</p>
+        <div class="gx-frame"><div class="app">
+          <div class="head">Database</div>
+          <div class="row"><i class="dot"></i><div class="tx"><div class="t">studio.sqlite · schema v21</div><div class="s">WAL 4 MB</div></div><span class="tr">682 MB</span></div>
+        </div></div>
+        <p class="src">Datos: no existen por API (son los tamaños reales de esta noche). Studio: endpoint nuevo (tamaño de los archivos y versión de esquema).</p>
+      </article>
+    </div>
+
+    <div data-pick-group>
+      <h2>Otras mejoras</h2>
+
+      <article data-pick="errores" data-recommended>
+        <h3>7. Errores recientes del servidor</h3>
+        <p class="how">Cuántos errores y avisos dejó el servidor en las últimas 24 h, y el último con su hora. Se lee cada 10 minutos o cuando falla un job.</p>
+        <div class="gx-frame"><div class="app">
+          <div class="head">Server log · 24 h</div>
+          <div class="row"><i class="dot r"></i><div class="tx"><div class="t">3 errors · 3 warnings</div><div class="s">19:37 worker: Antigravity expected one generate_image call and found 0.</div></div></div>
+        </div></div>
+        <p class="src">Datos: <code>/api/logs</code> ya existe, pero devuelve las últimas 300 líneas (60 KB). Studio: sin cambios para empezar; un filtro <code>?level=warn&amp;since=</code> lo bajaría a menos de 1 KB.</p>
+      </article>
+
+      <article data-pick="atascados" data-recommended>
+        <h3>8. Jobs atascados</h3>
+        <p class="how">Un grupo en curso que lleva más de 15 minutos sin avanzar sale como atascado, con enlace al job en Studio para cancelarlo. Los de revisión van a Mark as failed (B12), que necesita reiniciar Studio (idea 3).</p>
+        <div class="gx-frame"><div class="app">
+          <div class="head">Needs attention</div>
+          <div class="row"><i class="dot y"></i><div class="tx"><div class="t">Stuck · no progress for 42 min</div><div class="s">Fast and Faster · ChatGPT · <span class="lnk">Open the job</span></div></div></div>
+        </div></div>
+        <p class="src">Datos: resumen de jobs (<code>active[].updatedAt</code>). Studio: sin cambios. Valores de ejemplo.</p>
+      </article>
+
+      <article data-pick="actualizaciones">
+        <h3>9. Actualizaciones con detalle</h3>
+        <p class="how">Hoy el panel ya dice "Up to date". Esto añade cuándo se comprobó, cuántos commits hay nuevos, si está aplicando o reiniciando, y el motivo si algo lo bloquea. No la recomiendo ahora: lo que más importa ya se ve.</p>
+        <div class="gx-frame"><div class="app">
+          <div class="head">Updates</div>
+          <div class="row"><i class="dot"></i><div class="tx"><div class="t">Up to date</div><div class="s">Checked at 01:33</div></div></div>
+        </div></div>
+        <p class="src">Datos: <code>/api/updates</code> ya existe (3 ms). Studio: sin cambios.</p>
+      </article>
+    </div>
+  </div>
+
+  <gx-question tag="Q47" multiple title="¿Qué mejoras sumo al panel de Cozy Studio en Ghostex?">
+    <p>Marqué las seis que recomiendo. Las ideas 2, 3, 4 y 6 necesitan un cambio en Studio que se programa aparte; las demás pueden salir ya.</p>
+  </gx-question>
+</gx-questions>
+</body>
+</html>
